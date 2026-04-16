@@ -1,0 +1,19 @@
+[package]
+name = "ml-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+ort = { version = "2.0.0-rc.12", optional = true, default-features = false, features = ["load-dynamic"] }
+
+[features]
+default = []
+onnx = ["dep:ort", "ort/directml", "ort/std", "ort/ndarray", "ort/download-binaries", "ort/copy-dylibs", "ort/tls-native", "ort/api-24"]

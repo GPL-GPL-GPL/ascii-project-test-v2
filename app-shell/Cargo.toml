@@ -1,0 +1,21 @@
+[package]
+name = "app-shell"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+image.workspace = true
+pollster.workspace = true
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+winit.workspace = true
+
+media-core = { path = "../media-core" }
+platform-win = { path = "../platform-win" }
+project-core = { path = "../project-core" }
+render-core = { path = "../render-core" }

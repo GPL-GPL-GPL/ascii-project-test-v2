@@ -1,0 +1,24 @@
+[package]
+name = "render-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+font8x8.workspace = true
+image.workspace = true
+pollster.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+media-core = { path = "../media-core" }
+ml-core = { path = "../ml-core", features = ["onnx"] }
+project-core = { path = "../project-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,15 @@
+/target
+/vendor
+/.tmp-runtime
+/.idea
+/.vscode
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+*.onnx
+/exports
+/cache
+/thumbnails
+/proxies

@@ -1,0 +1,20 @@
+[package]
+name = "project-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+media-core = { path = "../media-core" }
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,1917 @@
+use anyhow::{Context, Result, anyhow};
+use egui::{
+    Align2, Color32, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
+};
+use egui_wgpu::RenderState;
+use media_core::{
+    AssetKind, WaveformSummary, encode_png_sequence_to_mp4, frame_index_at_time,
+    load_waveform_summary,
+};
+use platform_win::{
+    DevRuntimeStatus, pick_export_destination, pick_import_media, pick_new_project_root,
+    pick_project_root,
+};
+use project_core::{
+    AsciiBackgroundMode, AsciiCharset, AsciiColorMode, AsciiPaletteMode, AssetRecord,
+    Camera3DState, CompositionRecord, DerivedArtifactRecord, EdgeSpec, ExportJobRecord,
+    ExportStatus, ExportTarget, GraphDocument, NodeKind, NodeParams, NodeSpec, PixelSortGateMetric,
+    PixelSortSegmentation, PixelSortSortMetric, ProjectHandle, RenderTarget, SequenceRecord,
+    ThreeDPreviewMode, TimelineSourceRef, VideoDepthSampling, default_params_for_kind,
+};
+use render_core::{
+    GeneratedArtifact, GpuRenderBridge, RenderAsset, RenderDiagnostics, RenderEngine,
+    RenderInteractionMode, RenderOutputs, RenderPreview, RenderQuality, RenderRequest,
+    RenderResult, RenderSourceKind, RenderTimeContext, ThreeDRenderContext,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterTab {
+    Viewport,
+    Graph,
+    ThreeD,
+}
+
+enum PreviewSurface {
+    Cpu(TextureHandle),
+    Gpu { id: egui::TextureId, size: Vec2 },
+}
+
+pub struct StudioState {
+    renderer: RenderEngine,
+    runtime_status: DevRuntimeStatus,
+    pub project: Option<ProjectHandle>,
+    assets: Vec<AssetRecord>,
+    compositions: Vec<CompositionRecord>,
+    sequences: Vec<SequenceRecord>,
+    export_jobs: Vec<ExportJobRecord>,
+    derived_artifacts: Vec<DerivedArtifactRecord>,
+    waveforms: HashMap<String, WaveformSummary>,
+    preview_surface: Option<PreviewSurface>,
+    preview_dirty: bool,
+    selected_tab: CenterTab,
+    selected_node_ids: HashSet<String>,
+    selected_clip_id: Option<String>,
+    pending_edge_from: Option<String>,
+    graph_marquee_start: Option<Pos2>,
+    timeline_zoom: f32,
+    timeline_scroll_seconds: f32,
+    is_playing: bool,
+    last_playback_tick: Option<Instant>,
+    transport_playhead_seconds: Option<f32>,
+    export_target: ExportTarget,
+    last_preview_edit: Option<Instant>,
+    latest_diagnostics: Option<RenderDiagnostics>,
+    status: String,
+}
+
+impl Default for StudioState {
+    fn default() -> Self {
+        Self::new(DevRuntimeStatus::default())
+    }
+}
+
+impl StudioState {
+    pub fn new(runtime_status: DevRuntimeStatus) -> Self {
+        Self {
+            renderer: RenderEngine::new(),
+            runtime_status: runtime_status.clone(),
+            project: None,
+            assets: Vec::new(),
+            compositions: Vec::new(),
+            sequences: Vec::new(),
+            export_jobs: Vec::new(),
+            derived_artifacts: Vec::new(),
+            waveforms: HashMap::new(),
+            preview_surface: None,
+            preview_dirty: false,
+            selected_tab: CenterTab::Viewport,
+            selected_node_ids: HashSet::new(),
+            selected_clip_id: None,
+            pending_edge_from: None,
+            graph_marquee_start: None,
+            timeline_zoom: 1.0,
+            timeline_scroll_seconds: 0.0,
+            is_playing: false,
+            last_playback_tick: None,
+            transport_playhead_seconds: None,
+            export_target: ExportTarget::Png,
+            last_preview_edit: None,
+            latest_diagnostics: None,
+            status: if runtime_status.is_complete() {
+                "Choose or create a project to begin.".to_owned()
+            } else {
+                runtime_status.summary()
+            },
+        }
+    }
+}
+
+impl StudioState {
+    pub fn ui(&mut self, root_ui: &mut Ui, render_state: Option<&RenderState>) {
+        let ctx = root_ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
+        self.tick_playback();
+        self.ensure_gpu_bridge(render_state);
+        if self.preview_dirty {
+            let _ = self.refresh_preview(&ctx, render_state).map_err(|error| {
+                self.status = format!("Preview error: {error:#}");
+            });
+        }
+
+        egui::Panel::top("top_bar").show_inside(root_ui, |ui| {
+            self.top_bar(ui, render_state);
+        });
+
+        egui::Panel::left("asset_browser")
+            .resizable(true)
+            .default_size(250.0)
+            .show_inside(root_ui, |ui| {
+                self.asset_browser(ui);
+            });
+
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(280.0)
+            .show_inside(root_ui, |ui| {
+                self.inspector(ui);
+            });
+
+        egui::Panel::bottom("timeline_panel")
+            .resizable(true)
+            .default_size(220.0)
+            .show_inside(root_ui, |ui| {
+                self.timeline_panel(ui);
+            });
+
+        egui::CentralPanel::default().show_inside(root_ui, |ui| {
+            self.center_panel(ui);
+        });
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.key_pressed(egui::Key::Space)) {
+            self.toggle_playback();
+        }
+    }
+
+    fn tick_playback(&mut self) {
+        if !self.is_playing {
+            self.last_playback_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        let previous = self.last_playback_tick.replace(now).unwrap_or(now);
+        let delta_seconds = now.duration_since(previous).as_secs_f32();
+        if delta_seconds <= f32::EPSILON {
+            return;
+        }
+
+        let Some(sequence) = self.active_sequence() else {
+            self.is_playing = false;
+            return;
+        };
+        let current = self
+            .transport_playhead_seconds
+            .unwrap_or(sequence.timeline.playhead_seconds);
+        let duration = sequence
+            .duration_seconds
+            .max(1.0 / sequence.frame_rate.max(1) as f32);
+        let next = (current + delta_seconds).min(duration);
+        self.transport_playhead_seconds = Some(next);
+        self.preview_dirty = true;
+        self.last_preview_edit = Some(now);
+        if next >= duration - f32::EPSILON {
+            self.is_playing = false;
+        }
+    }
+
+    fn toggle_playback(&mut self) {
+        if self.is_playing {
+            self.is_playing = false;
+            self.last_playback_tick = None;
+            return;
+        }
+
+        let Some(sequence) = self.active_sequence() else {
+            return;
+        };
+        if self.transport_playhead_seconds.is_none() {
+            self.transport_playhead_seconds = Some(sequence.timeline.playhead_seconds);
+        }
+        self.is_playing = true;
+        self.last_playback_tick = Some(Instant::now());
+        self.preview_dirty = true;
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, render_state: Option<&RenderState>) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("New Project").clicked() {
+                if let Err(error) = self.new_project() {
+                    self.status = format!("New project failed: {error:#}");
+                } else {
+                    self.clear_preview_surface(render_state);
+                    self.preview_dirty = true;
+                }
+            }
+
+            if ui.button("Open Project").clicked() {
+                if let Err(error) = self.open_project() {
+                    self.status = format!("Open failed: {error:#}");
+                } else {
+                    self.clear_preview_surface(render_state);
+                    self.preview_dirty = true;
+                }
+            }
+
+            if ui.button("Save").clicked() {
+                if let Err(error) = self.save_project() {
+                    self.status = format!("Save failed: {error:#}");
+                } else {
+                    self.status = "Project saved.".to_owned();
+                }
+            }
+
+            if ui.button("Import Media").clicked() {
+                if let Err(error) = self.import_media() {
+                    self.status = format!("Import failed: {error:#}");
+                } else {
+                    self.preview_dirty = true;
+                }
+            }
+
+            ui.separator();
+            if ui
+                .button(if self.is_playing { "Pause" } else { "Play" })
+                .clicked()
+            {
+                self.toggle_playback();
+            }
+            if let Some(sequence) = self.active_sequence() {
+                let fps = sequence.frame_rate.max(1) as f32;
+                let playhead = self
+                    .transport_playhead_seconds
+                    .unwrap_or(sequence.timeline.playhead_seconds);
+                ui.label(format!(
+                    "{playhead:.2}s • frame {}",
+                    frame_index_at_time(playhead, Some(fps))
+                ));
+            }
+
+            ComboBox::from_label("Export")
+                .selected_text(export_target_label(self.export_target))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.export_target, ExportTarget::Png, "PNG");
+                    ui.selectable_value(
+                        &mut self.export_target,
+                        ExportTarget::AsciiText,
+                        "ASCII Text",
+                    );
+                    ui.selectable_value(
+                        &mut self.export_target,
+                        ExportTarget::AsciiHtml,
+                        "ASCII HTML",
+                    );
+                    ui.selectable_value(&mut self.export_target, ExportTarget::Mp4, "MP4");
+                });
+
+            if ui.button("Export").clicked() {
+                if let Err(error) = self.export_current() {
+                    self.status = format!("Export failed: {error:#}");
+                }
+            }
+
+            ui.separator();
+            ui.label(format!("Renderer: {}", self.renderer.backend_name()));
+        });
+
+        ui.add_space(4.0);
+        ui.colored_label(Color32::from_rgb(190, 210, 255), &self.status);
+        if !self.runtime_status.is_complete() {
+            ui.small(self.runtime_status.summary());
+        }
+    }
+
+    fn asset_browser(&mut self, ui: &mut Ui) {
+        ui.heading("Assets");
+        ui.label(format!("{} imported", self.assets.len()));
+        ui.separator();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for asset in &self.assets {
+                let kind = match asset.kind {
+                    AssetKind::Image => "Image",
+                    AssetKind::Video => "Video",
+                    AssetKind::Audio => "Audio",
+                    AssetKind::Unknown => "Unknown",
+                };
+                ui.group(|ui| {
+                    ui.label(&asset.source_file_name);
+                    ui.small(format!(
+                        "{kind} • {}",
+                        asset.content_hash.chars().take(10).collect::<String>()
+                    ));
+                    if let Some(width) = asset.metadata.width {
+                        ui.small(format!(
+                            "{}x{}",
+                            width,
+                            asset.metadata.height.unwrap_or_default()
+                        ));
+                    }
+                    if let Some(duration) = asset.metadata.duration_seconds {
+                        ui.small(format!("{duration:.2}s"));
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn inspector(&mut self, ui: &mut Ui) {
+        ui.heading("Inspector");
+        ui.separator();
+
+        let Some(project) = self.project.as_mut() else {
+            ui.label("No project loaded.");
+            return;
+        };
+
+        ui.label(format!("Project: {}", project.document.name));
+        ui.small(format!(
+            "Schema v{} • {} assets",
+            project.document.schema_version,
+            self.assets.len()
+        ));
+
+        ui.add_space(8.0);
+
+        ComboBox::from_label("Composition")
+            .selected_text(
+                self.compositions
+                    .iter()
+                    .find(|composition| {
+                        composition.id == project.document.settings.active_composition_id
+                    })
+                    .map(|composition| composition.name.clone())
+                    .unwrap_or_else(|| "Select".to_owned()),
+            )
+            .show_ui(ui, |ui| {
+                for composition in &self.compositions {
+                    if ui
+                        .selectable_label(
+                            composition.id == project.document.settings.active_composition_id,
+                            &composition.name,
+                        )
+                        .clicked()
+                    {
+                        project.document.settings.active_composition_id = composition.id.clone();
+                        let _ = project.save().map_err(|error| {
+                            self.status =
+                                format!("Failed to save composition selection: {error:#}");
+                        });
+                        self.preview_dirty = true;
+                    }
+                }
+            });
+
+        ComboBox::from_label("Sequence")
+            .selected_text(
+                self.sequences
+                    .iter()
+                    .find(|sequence| sequence.id == project.document.settings.active_sequence_id)
+                    .map(|sequence| sequence.name.clone())
+                    .unwrap_or_else(|| "Select".to_owned()),
+            )
+            .show_ui(ui, |ui| {
+                for sequence in &self.sequences {
+                    if ui
+                        .selectable_label(
+                            sequence.id == project.document.settings.active_sequence_id,
+                            &sequence.name,
+                        )
+                        .clicked()
+                    {
+                        project.document.settings.active_sequence_id = sequence.id.clone();
+                        let _ = project.save().map_err(|error| {
+                            self.status = format!("Failed to save sequence selection: {error:#}");
+                        });
+                    }
+                }
+            });
+
+        ComboBox::from_label("Render Target")
+            .selected_text(render_target_label(
+                project.document.settings.active_render_target,
+            ))
+            .show_ui(ui, |ui| {
+                for target in [
+                    RenderTarget::Preview2D,
+                    RenderTarget::Preview3DExtrude,
+                    RenderTarget::Preview3DParallax,
+                ] {
+                    if ui
+                        .selectable_label(
+                            project.document.settings.active_render_target == target,
+                            render_target_label(target),
+                        )
+                        .clicked()
+                    {
+                        project.document.settings.active_render_target = target;
+                        let _ = project.save().map_err(|error| {
+                            self.status = format!("Failed to save render target: {error:#}");
+                        });
+                        self.preview_dirty = true;
+                    }
+                }
+            });
+
+        ui.separator();
+        ui.heading("3D Camera");
+        let mut camera_changed = false;
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(&mut project.document.settings.camera_3d.yaw, -180.0..=180.0)
+                    .text("Yaw"),
+            )
+            .changed();
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(&mut project.document.settings.camera_3d.pitch, -89.0..=89.0)
+                    .text("Pitch"),
+            )
+            .changed();
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(&mut project.document.settings.camera_3d.distance, 0.5..=6.0)
+                    .text("Distance"),
+            )
+            .changed();
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(&mut project.document.settings.camera_3d.pan_x, -2.0..=2.0)
+                    .text("Pan X"),
+            )
+            .changed();
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(&mut project.document.settings.camera_3d.pan_y, -2.0..=2.0)
+                    .text("Pan Y"),
+            )
+            .changed();
+        camera_changed |= ui
+            .add(
+                egui::Slider::new(
+                    &mut project.document.settings.camera_3d.fov_degrees,
+                    20.0..=90.0,
+                )
+                .text("FOV"),
+            )
+            .changed();
+        if ui.button("Reset Camera").clicked() {
+            project.document.settings.camera_3d = Camera3DState::default();
+            camera_changed = true;
+        }
+        if camera_changed {
+            let _ = project.save().map_err(|error| {
+                self.status = format!("Failed to save camera state: {error:#}");
+            });
+            self.preview_dirty = true;
+            self.last_preview_edit = Some(Instant::now());
+        }
+
+        ui.separator();
+        ui.heading("Runtime");
+        ui.small(self.runtime_status.summary());
+        if let Some(diagnostics) = &self.latest_diagnostics {
+            ui.small(format!("Backend: {}", diagnostics.backend_name));
+            ui.small(format!("Mode: {:?}", diagnostics.interaction_mode));
+            if let Some(preview_source) = &diagnostics.preview_source {
+                ui.small(format!("Preview Source: {preview_source}"));
+            }
+            if let Some(depth_backend) = diagnostics.depth_backend {
+                ui.small(format!("Depth: {:?}", depth_backend));
+            }
+            if let Some(depth_runtime) = &diagnostics.depth_runtime {
+                ui.small(format!("Depth Runtime: {depth_runtime}"));
+            }
+            if let Some(depth_model_path) = &diagnostics.depth_model_path {
+                ui.small(format!("Depth Model: {depth_model_path}"));
+            }
+            if let Some(frame_identity) = &diagnostics.frame_identity {
+                ui.small(format!("Frame: {frame_identity}"));
+            }
+            if let Some(depth_frame_identity) = &diagnostics.depth_frame_identity {
+                ui.small(format!("Depth Sample: {depth_frame_identity}"));
+            }
+            if let Some(cache_key) = &diagnostics.depth_cache_key {
+                ui.small(format!(
+                    "Depth cache: {}{}",
+                    if diagnostics.depth_cache_hit {
+                        "hit "
+                    } else {
+                        "miss "
+                    },
+                    &cache_key[..cache_key.len().min(12)]
+                ));
+            }
+        } else {
+            ui.small("No render diagnostics yet.");
+        }
+
+        ui.separator();
+        ui.heading("Selection");
+        if self.selected_node_ids.is_empty() {
+            ui.small("No node selected.");
+        } else if let Some(mut composition) = self.active_composition() {
+            if let Some(node) = composition
+                .graph
+                .nodes
+                .iter_mut()
+                .find(|node| self.selected_node_ids.contains(&node.id))
+            {
+                ui.label(format!("{:?}", node.kind));
+                ui.small(&node.id);
+                if self.node_inspector(ui, node) {
+                    if let Err(error) = self.save_composition(composition) {
+                        self.status = format!("Failed to save node edits: {error:#}");
+                    }
+                }
+            }
+        }
+
+        ui.separator();
+        ui.heading("Exports");
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .show(ui, |ui| {
+                for job in &self.export_jobs {
+                    ui.group(|ui| {
+                        ui.label(format!(
+                            "{} • {}",
+                            export_target_label(job.target),
+                            job.source_ref
+                        ));
+                        ui.small(format!("{:?} • {:.0}%", job.status, job.progress * 100.0));
+                        if let Some(path) = &job.output_path {
+                            ui.small(path);
+                        }
+                        if let Some(failure) = &job.failure_detail {
+                            ui.colored_label(Color32::LIGHT_RED, failure);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn node_inspector(&mut self, ui: &mut Ui, node: &mut NodeSpec) -> bool {
+        let mut changed = false;
+        ui.checkbox(&mut node.enabled, "Enabled")
+            .changed()
+            .then(|| changed = true);
+        ui.horizontal(|ui| {
+            ui.label("X");
+            changed |= ui
+                .add(egui::DragValue::new(&mut node.position[0]).speed(1.0))
+                .changed();
+            ui.label("Y");
+            changed |= ui
+                .add(egui::DragValue::new(&mut node.position[1]).speed(1.0))
+                .changed();
+        });
+
+        match &mut node.params {
+            NodeParams::AssetInput(params) => {
+                ui.label(format!(
+                    "Asset: {}",
+                    params.asset_id.clone().unwrap_or_else(|| "None".to_owned())
+                ));
+            }
+            NodeParams::PixelSort(params) => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.threshold, 0.0..=1.0).text("Threshold"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.max_span, 2..=256).text("Max Span"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut params.direction.angle_degrees, 0.0..=359.0)
+                            .text("Angle"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.edge_weight, 0.0..=1.0).text("Edge Weight"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.randomness, 0.0..=1.0).text("Randomness"))
+                    .changed();
+                ComboBox::from_label("Sort Metric")
+                    .selected_text(format!("{:?}", params.sort_metric))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.sort_metric,
+                                PixelSortSortMetric::Luma,
+                                "Luma",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.sort_metric,
+                                PixelSortSortMetric::Hue,
+                                "Hue",
+                            )
+                            .changed();
+                    });
+                ComboBox::from_label("Gate Metric")
+                    .selected_text(format!("{:?}", params.gate_metric))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.gate_metric,
+                                PixelSortGateMetric::Brightness,
+                                "Brightness",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.gate_metric,
+                                PixelSortGateMetric::Saturation,
+                                "Saturation",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.gate_metric,
+                                PixelSortGateMetric::Edges,
+                                "Edges",
+                            )
+                            .changed();
+                    });
+                ComboBox::from_label("Segmentation")
+                    .selected_text(format!("{:?}", params.segmentation))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.segmentation,
+                                PixelSortSegmentation::Threshold,
+                                "Threshold",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.segmentation,
+                                PixelSortSegmentation::EdgeAware,
+                                "Edge Aware",
+                            )
+                            .changed();
+                    });
+            }
+            NodeParams::Ascii(params) => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.glyph_width, 4..=24).text("Glyph Width"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.glyph_height, 4..=24).text("Glyph Height"))
+                    .changed();
+                changed |= ui.checkbox(&mut params.invert, "Invert").changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.contrast, 0.2..=2.5).text("Contrast"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.brightness_bias, -1.0..=1.0).text("Bias"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.edge_emphasis, 0.0..=1.0).text("Edge"))
+                    .changed();
+                ComboBox::from_label("Charset")
+                    .selected_text(format!("{:?}", params.charset))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(&mut params.charset, AsciiCharset::Classic, "Classic")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut params.charset, AsciiCharset::Blocks, "Blocks")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(&mut params.charset, AsciiCharset::Dense, "Dense")
+                            .changed();
+                    });
+                ComboBox::from_label("Color")
+                    .selected_text(format!("{:?}", params.color_mode))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.color_mode,
+                                AsciiColorMode::SourceColor,
+                                "Source",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.color_mode,
+                                AsciiColorMode::Monochrome,
+                                "Mono",
+                            )
+                            .changed();
+                    });
+                ComboBox::from_label("Palette")
+                    .selected_text(format!("{:?}", params.palette_mode))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.palette_mode,
+                                AsciiPaletteMode::FullColor,
+                                "Full",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.palette_mode,
+                                AsciiPaletteMode::Quantized16,
+                                "Quantized16",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.palette_mode,
+                                AsciiPaletteMode::Monochrome,
+                                "Monochrome",
+                            )
+                            .changed();
+                    });
+                ComboBox::from_label("Background")
+                    .selected_text(format!("{:?}", params.background_mode))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.background_mode,
+                                AsciiBackgroundMode::Dark,
+                                "Dark",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.background_mode,
+                                AsciiBackgroundMode::Transparent,
+                                "Transparent",
+                            )
+                            .changed();
+                        changed |= ui
+                            .selectable_value(
+                                &mut params.background_mode,
+                                AsciiBackgroundMode::SourceAverage,
+                                "Source Avg",
+                            )
+                            .changed();
+                    });
+            }
+            NodeParams::ChromaticShift(params) => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.amount, 0.0..=24.0).text("Amount"))
+                    .changed();
+            }
+            NodeParams::Streak(params) => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.length, 1..=96).text("Length"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.attenuation, 0.1..=1.0).text("Attenuation"))
+                    .changed();
+            }
+            NodeParams::Glitch(params) => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.intensity, 0.0..=1.0).text("Intensity"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut params.scanline_jitter, 0.0..=1.0).text("Scanline"))
+                    .changed();
+            }
+            NodeParams::Output => {
+                ui.small("Output node");
+            }
+        }
+
+        if changed {
+            self.preview_dirty = true;
+            self.last_preview_edit = Some(Instant::now());
+        }
+        changed
+    }
+
+    fn center_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.selected_tab, CenterTab::Viewport, "Viewport");
+            ui.selectable_value(&mut self.selected_tab, CenterTab::Graph, "Graph");
+            ui.selectable_value(&mut self.selected_tab, CenterTab::ThreeD, "3D");
+        });
+        ui.separator();
+
+        match self.selected_tab {
+            CenterTab::Viewport => self.viewport_panel(ui),
+            CenterTab::Graph => self.graph_panel(ui),
+            CenterTab::ThreeD => self.three_d_panel(ui),
+        }
+    }
+
+    fn viewport_panel(&mut self, ui: &mut Ui) {
+        ui.heading("Viewport");
+        ui.small("Shared preview/export render path");
+        ui.add_space(6.0);
+
+        match &self.preview_surface {
+            Some(PreviewSurface::Cpu(texture)) => {
+                let available = ui.available_size();
+                let texture_size = texture.size_vec2();
+                let scale = (available.x / texture_size.x)
+                    .min(available.y / texture_size.y)
+                    .max(0.1);
+                let desired = texture_size * scale;
+                ui.image((texture.id(), desired));
+            }
+            Some(PreviewSurface::Gpu { id, size }) => {
+                let available = ui.available_size();
+                let scale = (available.x / size.x).min(available.y / size.y).max(0.1);
+                let desired = *size * scale;
+                ui.image((*id, desired));
+            }
+            None => {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Import an image or connect a graph to see a preview.");
+                });
+            }
+        }
+    }
+
+    fn three_d_panel(&mut self, ui: &mut Ui) {
+        ui.heading("3D Preview");
+        ui.small("Orbit with drag, pan with middle-drag, dolly with scroll.");
+
+        let Some(project) = self.project.as_ref() else {
+            ui.label("Open a project to use the 3D viewport.");
+            return;
+        };
+        let Some(mut composition) = self.active_composition() else {
+            ui.label("No active composition.");
+            return;
+        };
+        let mut camera = project.document.settings.camera_3d;
+        let mut render_target = project.document.settings.active_render_target;
+
+        ui.horizontal(|ui| {
+            if ui.button("Extrude").clicked() {
+                composition.three_d.mode = ThreeDPreviewMode::Extrude;
+                render_target = RenderTarget::Preview3DExtrude;
+            }
+            if ui.button("Parallax").clicked() {
+                composition.three_d.mode = ThreeDPreviewMode::Parallax;
+                render_target = RenderTarget::Preview3DParallax;
+            }
+            if ui.button("Reset Camera").clicked() {
+                camera = Camera3DState::default();
+            }
+        });
+
+        let mut changed = false;
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut composition.three_d.depth_strength, 0.0..=2.0)
+                    .text("Depth Strength"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut composition.three_d.depth_smoothing, 0.0..=1.0)
+                    .text("Depth Smoothing"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut composition.three_d.temporal_smoothing, 0.0..=1.0)
+                    .text("Temporal Smooth"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut composition.three_d.extrude_scale, 1.0..=96.0)
+                    .text("Extrude Scale"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut composition.three_d.parallax_layers, 1..=16)
+                    .text("Parallax Layers"),
+            )
+            .changed();
+        ComboBox::from_label("Video Sampling")
+            .selected_text(format!("{:?}", composition.three_d.video_sampling))
+            .show_ui(ui, |ui| {
+                changed |= ui
+                    .selectable_value(
+                        &mut composition.three_d.video_sampling,
+                        VideoDepthSampling::EveryFrame,
+                        "Every Frame",
+                    )
+                    .changed();
+                changed |= ui
+                    .selectable_value(
+                        &mut composition.three_d.video_sampling,
+                        VideoDepthSampling::Every2Frames,
+                        "Every 2",
+                    )
+                    .changed();
+                changed |= ui
+                    .selectable_value(
+                        &mut composition.three_d.video_sampling,
+                        VideoDepthSampling::Every4Frames,
+                        "Every 4",
+                    )
+                    .changed();
+            });
+
+        let available = ui.available_size();
+        let (rect, response) = ui.allocate_exact_size(available, Sense::drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(18, 20, 26));
+        painter.rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(1.0, Color32::from_rgb(50, 58, 72)),
+            egui::StrokeKind::Outside,
+        );
+
+        if response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            camera.yaw += delta.x * 0.3;
+            camera.pitch = (camera.pitch - delta.y * 0.2).clamp(-89.0, 89.0);
+            changed = true;
+        }
+        if response.dragged_by(egui::PointerButton::Middle) {
+            let delta = response.drag_delta();
+            camera.pan_x += delta.x / rect.width().max(1.0);
+            camera.pan_y += delta.y / rect.height().max(1.0);
+            changed = true;
+        }
+        if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll.abs() > f32::EPSILON {
+                camera.distance = (camera.distance - scroll * 0.002).clamp(0.5, 6.0);
+                changed = true;
+            }
+        }
+
+        if changed
+            || camera != project.document.settings.camera_3d
+            || render_target != project.document.settings.active_render_target
+        {
+            if let Some(project) = self.project.as_mut() {
+                project.document.settings.camera_3d = camera;
+                project.document.settings.active_render_target = render_target;
+                let _ = project.save().map_err(|error| {
+                    self.status = format!("Failed to save 3D viewport state: {error:#}");
+                });
+            }
+            if let Err(error) = self.save_composition(composition.clone()) {
+                self.status = format!("Failed to save 3D settings: {error:#}");
+            }
+            self.preview_dirty = true;
+            self.last_preview_edit = Some(Instant::now());
+        }
+
+        self.viewport_panel(ui);
+    }
+
+    fn graph_panel(&mut self, ui: &mut Ui) {
+        let Some(mut composition) = self.active_composition() else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Open a project to edit the graph.");
+            });
+            return;
+        };
+
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            for kind in [
+                NodeKind::PixelSort,
+                NodeKind::Ascii,
+                NodeKind::ChromaticShift,
+                NodeKind::Streak,
+                NodeKind::Glitch,
+            ] {
+                if ui.button(format!("Add {:?}", kind)).clicked() {
+                    composition.graph.nodes.push(NodeSpec {
+                        id: format!("node_{}", composition.graph.nodes.len() + 1),
+                        kind,
+                        params: default_params_for_kind(kind),
+                        enabled: true,
+                        position: [220.0 + composition.graph.nodes.len() as f32 * 24.0, 220.0],
+                    });
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, Color32::from_rgb(18, 20, 26));
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, Color32::from_rgb(45, 48, 60)),
+            egui::StrokeKind::Outside,
+        );
+
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        if response.hovered() && scroll.abs() > f32::EPSILON {
+            composition.graph.view.zoom =
+                (composition.graph.view.zoom * (1.0 + scroll * 0.0015)).clamp(0.35, 2.5);
+            changed = true;
+        }
+
+        if response.dragged_by(egui::PointerButton::Middle) {
+            let delta = response.drag_delta();
+            composition.graph.view.pan_x += delta.x;
+            composition.graph.view.pan_y += delta.y;
+            changed = true;
+        }
+
+        let to_screen = |point: [f32; 2], graph: &GraphDocument| -> Pos2 {
+            Pos2::new(
+                rect.left() + graph.view.pan_x + point[0] * graph.view.zoom,
+                rect.top() + graph.view.pan_y + point[1] * graph.view.zoom,
+            )
+        };
+
+        for edge in &composition.graph.edges {
+            if let (Some(from), Some(to)) = (
+                composition
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == edge.from_node),
+                composition
+                    .graph
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == edge.to_node),
+            ) {
+                let from_pos =
+                    to_screen(from.position, &composition.graph) + Vec2::new(140.0, 28.0);
+                let to_pos = to_screen(to.position, &composition.graph) + Vec2::new(0.0, 28.0);
+                painter.add(Shape::line_segment(
+                    [from_pos, to_pos],
+                    Stroke::new(2.0, Color32::from_rgb(120, 190, 255)),
+                ));
+            }
+        }
+
+        let mut marquee_rect = None;
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.graph_marquee_start = ui.input(|input| input.pointer.interact_pos());
+        }
+        if let Some(start) = self.graph_marquee_start {
+            if let Some(current) = ui.input(|input| input.pointer.interact_pos()) {
+                marquee_rect = Some(Rect::from_two_pos(start, current));
+                painter.rect_stroke(
+                    marquee_rect.unwrap(),
+                    4.0,
+                    Stroke::new(1.0, Color32::from_rgb(120, 190, 255)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if response.drag_stopped() {
+                if let Some(selection_rect) = marquee_rect {
+                    self.selected_node_ids = composition
+                        .graph
+                        .nodes
+                        .iter()
+                        .filter(|node| {
+                            let node_rect = Rect::from_min_size(
+                                to_screen(node.position, &composition.graph),
+                                Vec2::new(140.0, 56.0),
+                            );
+                            selection_rect.intersects(node_rect)
+                        })
+                        .map(|node| node.id.clone())
+                        .collect();
+                }
+                self.graph_marquee_start = None;
+            }
+        }
+
+        let graph_view = composition.graph.view;
+        for node in &mut composition.graph.nodes {
+            let node_rect = Rect::from_min_size(
+                Pos2::new(
+                    rect.left() + graph_view.pan_x + node.position[0] * graph_view.zoom,
+                    rect.top() + graph_view.pan_y + node.position[1] * graph_view.zoom,
+                ),
+                Vec2::new(140.0, 56.0),
+            );
+            let id = ui.make_persistent_id(("node", node.id.clone()));
+            let node_response = ui.interact(node_rect, id, Sense::click_and_drag());
+
+            if node_response.clicked() {
+                self.selected_node_ids.clear();
+                self.selected_node_ids.insert(node.id.clone());
+            }
+
+            if node_response.dragged() {
+                let delta = node_response.drag_delta() / composition.graph.view.zoom;
+                node.position[0] += delta.x;
+                node.position[1] += delta.y;
+                changed = true;
+            }
+
+            let fill = if self.selected_node_ids.contains(&node.id) {
+                Color32::from_rgb(56, 82, 122)
+            } else {
+                Color32::from_rgb(36, 40, 52)
+            };
+            painter.rect_filled(node_rect, 8.0, fill);
+            painter.rect_stroke(
+                node_rect,
+                8.0,
+                Stroke::new(1.0, Color32::from_rgb(120, 130, 150)),
+                egui::StrokeKind::Outside,
+            );
+            painter.text(
+                node_rect.left_top() + Vec2::new(10.0, 10.0),
+                Align2::LEFT_TOP,
+                format!("{:?}", node.kind),
+                FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+            painter.text(
+                node_rect.left_bottom() + Vec2::new(10.0, -10.0),
+                Align2::LEFT_BOTTOM,
+                &node.id,
+                FontId::monospace(11.0),
+                Color32::from_rgb(190, 200, 220),
+            );
+
+            let input_anchor = Rect::from_center_size(
+                node_rect.left_center() + Vec2::new(0.0, 0.0),
+                Vec2::splat(12.0),
+            );
+            let output_anchor = Rect::from_center_size(node_rect.right_center(), Vec2::splat(12.0));
+            painter.circle_filled(input_anchor.center(), 5.0, Color32::from_rgb(255, 211, 94));
+            painter.circle_filled(
+                output_anchor.center(),
+                5.0,
+                Color32::from_rgb(120, 190, 255),
+            );
+
+            if ui
+                .interact(
+                    input_anchor,
+                    ui.make_persistent_id(("node-input", node.id.clone())),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                if let Some(from_node) = self.pending_edge_from.take() {
+                    if from_node != node.id {
+                        composition.graph.edges.push(EdgeSpec {
+                            from_node,
+                            from_socket: "image".to_owned(),
+                            to_node: node.id.clone(),
+                            to_socket: "image".to_owned(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+
+            if ui
+                .interact(
+                    output_anchor,
+                    ui.make_persistent_id(("node-output", node.id.clone())),
+                    Sense::click(),
+                )
+                .clicked()
+            {
+                self.pending_edge_from = Some(node.id.clone());
+            }
+        }
+
+        if changed {
+            if let Err(error) = self.save_composition(composition) {
+                self.status = format!("Failed to save graph edits: {error:#}");
+            }
+        }
+    }
+
+    fn timeline_panel(&mut self, ui: &mut Ui) {
+        let Some(mut sequence) = self.active_sequence() else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Timeline will appear when a project is open.");
+            });
+            return;
+        };
+        let current_playhead = self
+            .transport_playhead_seconds
+            .unwrap_or(sequence.timeline.playhead_seconds);
+
+        let px_per_second = 96.0 * self.timeline_zoom;
+        let header_width = 120.0;
+        let track_height = 48.0;
+        let total_height = (sequence.timeline.tracks.len().max(1) as f32 * track_height) + 40.0;
+        let desired = Vec2::new(
+            ui.available_width(),
+            total_height.max(ui.available_height()),
+        );
+        let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8.0, Color32::from_rgb(15, 17, 23));
+
+        if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta);
+            if scroll.y.abs() > f32::EPSILON {
+                self.timeline_zoom =
+                    (self.timeline_zoom * (1.0 + scroll.y * 0.0015)).clamp(0.5, 4.0);
+            }
+            if scroll.x.abs() > f32::EPSILON {
+                self.timeline_scroll_seconds =
+                    (self.timeline_scroll_seconds - scroll.x / px_per_second).max(0.0);
+            }
+        }
+
+        let mut changed = false;
+        for (track_index, track) in sequence.timeline.tracks.iter_mut().enumerate() {
+            let row_top = rect.top() + 12.0 + track_index as f32 * track_height;
+            let row_rect = Rect::from_min_size(
+                Pos2::new(rect.left() + 8.0, row_top),
+                Vec2::new(rect.width() - 16.0, track_height - 8.0),
+            );
+            painter.rect_filled(row_rect, 6.0, Color32::from_rgb(25, 28, 36));
+            painter.text(
+                row_rect.left_center() + Vec2::new(10.0, 0.0),
+                Align2::LEFT_CENTER,
+                &track.name,
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+
+            for clip in &mut track.clips {
+                let x = row_rect.left()
+                    + header_width
+                    + (clip.start_seconds - self.timeline_scroll_seconds) * px_per_second;
+                let width = clip.duration_seconds.max(0.1) * px_per_second;
+                let clip_rect = Rect::from_min_size(
+                    Pos2::new(x, row_rect.top() + 6.0),
+                    Vec2::new(width.max(20.0), row_rect.height() - 12.0),
+                );
+                let id = ui.make_persistent_id(("clip", clip.id.clone()));
+                let clip_response = ui.interact(clip_rect, id, Sense::click_and_drag());
+                if clip_response.clicked() {
+                    self.selected_clip_id = Some(clip.id.clone());
+                }
+                if clip_response.dragged() {
+                    clip.start_seconds = (clip.start_seconds
+                        + clip_response.drag_delta().x / px_per_second)
+                        .max(0.0);
+                    changed = true;
+                }
+                let fill = if self.selected_clip_id.as_deref() == Some(&clip.id) {
+                    Color32::from_rgb(140, 108, 56)
+                } else {
+                    Color32::from_rgb(74, 91, 130)
+                };
+                painter.rect_filled(clip_rect, 6.0, fill);
+                if let TimelineSourceRef::Asset(asset_id) = &clip.source
+                    && let Some(waveform) = self.waveforms.get(asset_id)
+                {
+                    let bucket_len = waveform.buckets.len().max(1);
+                    let bar_width = (clip_rect.width() / bucket_len as f32).max(1.0);
+                    for (index, amplitude) in waveform.buckets.iter().enumerate() {
+                        let x = clip_rect.left() + index as f32 * bar_width;
+                        if x > clip_rect.right() {
+                            break;
+                        }
+                        let height = amplitude.clamp(0.0, 1.0) * (clip_rect.height() * 0.45);
+                        let center_y = clip_rect.center().y;
+                        painter.line_segment(
+                            [
+                                Pos2::new(x, center_y - height),
+                                Pos2::new(x, center_y + height),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgb(235, 221, 160)),
+                        );
+                    }
+                }
+                painter.text(
+                    clip_rect.left_center() + Vec2::new(8.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    &clip.label,
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        if response.clicked() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let seconds = ((pointer.x - rect.left() - header_width) / px_per_second)
+                    + self.timeline_scroll_seconds;
+                sequence.timeline.playhead_seconds = seconds.max(0.0);
+                self.transport_playhead_seconds = Some(sequence.timeline.playhead_seconds);
+                self.is_playing = false;
+                self.last_playback_tick = None;
+                changed = true;
+                self.preview_dirty = true;
+            }
+        }
+
+        let playhead_x = rect.left()
+            + header_width
+            + (current_playhead - self.timeline_scroll_seconds) * px_per_second;
+        painter.line_segment(
+            [
+                Pos2::new(playhead_x, rect.top()),
+                Pos2::new(playhead_x, rect.bottom()),
+            ],
+            Stroke::new(2.0, Color32::from_rgb(255, 110, 110)),
+        );
+
+        if changed {
+            sequence.timeline.playhead_seconds = self
+                .transport_playhead_seconds
+                .unwrap_or(sequence.timeline.playhead_seconds);
+            sequence.duration_seconds = sequence
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .map(|clip| clip.start_seconds + clip.duration_seconds)
+                .fold(0.0_f32, f32::max);
+            if let Err(error) = self.save_sequence(sequence) {
+                self.status = format!("Failed to save timeline edits: {error:#}");
+            }
+        }
+    }
+
+    fn new_project(&mut self) -> Result<()> {
+        let root =
+            pick_new_project_root().ok_or_else(|| anyhow!("project folder selection cancelled"))?;
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Ascii Project v2")
+            .to_owned();
+        let project = ProjectHandle::create_new(&root, name)?;
+        self.project = Some(project);
+        self.sync_from_project()?;
+        self.reset_transport();
+        self.status = format!("Created project at {}", root.display());
+        Ok(())
+    }
+
+    fn open_project(&mut self) -> Result<()> {
+        let root =
+            pick_project_root().ok_or_else(|| anyhow!("project folder selection cancelled"))?;
+        let project = ProjectHandle::open(&root)?;
+        self.project = Some(project);
+        self.sync_from_project()?;
+        self.reset_transport();
+        self.status = format!("Opened {}", root.display());
+        Ok(())
+    }
+
+    fn save_project(&mut self) -> Result<()> {
+        let project = self
+            .project
+            .as_mut()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        project.save()?;
+        self.sync_from_project()
+    }
+
+    fn import_media(&mut self) -> Result<()> {
+        let source = pick_import_media().ok_or_else(|| anyhow!("import cancelled"))?;
+        let project = self
+            .project
+            .as_mut()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        let asset = project.import_asset(&source)?;
+        self.sync_from_project()?;
+        self.selected_node_ids.clear();
+        self.status = format!("Imported {}", asset.source_file_name);
+        Ok(())
+    }
+
+    fn export_current(&mut self) -> Result<()> {
+        let request = match self.export_target {
+            ExportTarget::Png => self.build_render_request(
+                RenderQuality::Final,
+                RenderOutputs::export_image(),
+                RenderInteractionMode::Export,
+            )?,
+            ExportTarget::AsciiText | ExportTarget::AsciiHtml => self.build_render_request(
+                RenderQuality::Final,
+                RenderOutputs::export_ascii(),
+                RenderInteractionMode::Export,
+            )?,
+            ExportTarget::Mp4 => self.build_render_request(
+                RenderQuality::Final,
+                RenderOutputs::export_image(),
+                RenderInteractionMode::Export,
+            )?,
+        };
+        let default_name = match self.export_target {
+            ExportTarget::Png => "export.png",
+            ExportTarget::AsciiText => "export.txt",
+            ExportTarget::AsciiHtml => "export.html",
+            ExportTarget::Mp4 => "export.mp4",
+        };
+        let extension = match self.export_target {
+            ExportTarget::Png => "png",
+            ExportTarget::AsciiText => "txt",
+            ExportTarget::AsciiHtml => "html",
+            ExportTarget::Mp4 => "mp4",
+        };
+        let destination = pick_export_destination(default_name, extension)
+            .ok_or_else(|| anyhow!("export cancelled"))?;
+
+        let composition_id = request.composition.id.clone();
+        let mut job = {
+            let project = self
+                .project
+                .as_mut()
+                .ok_or_else(|| anyhow!("no project is open"))?;
+            let mut job = project
+                .create_export_job(format!("composition:{composition_id}"), self.export_target)?;
+            job.status = ExportStatus::Running;
+            job.progress = 0.1;
+            project.update_export_job(&job)?;
+            job
+        };
+
+        match self.export_target {
+            ExportTarget::Png => {
+                let result = self.renderer.render(&request)?;
+                let image = result.image.ok_or_else(|| {
+                    anyhow!("renderer did not return an RGBA image for PNG export")
+                })?;
+                image.save(&destination)?;
+            }
+            ExportTarget::AsciiText => {
+                let result = self.renderer.render(&request)?;
+                fs::write(
+                    &destination,
+                    result
+                        .ascii_text
+                        .ok_or_else(|| anyhow!("renderer did not return ASCII text"))?,
+                )
+                .with_context(|| format!("failed to write {}", destination.display()))?;
+            }
+            ExportTarget::AsciiHtml => {
+                let result = self.renderer.render(&request)?;
+                fs::write(
+                    &destination,
+                    result
+                        .ascii_html
+                        .ok_or_else(|| anyhow!("renderer did not return ASCII HTML"))?,
+                )
+                .with_context(|| format!("failed to write {}", destination.display()))?;
+            }
+            ExportTarget::Mp4 => {
+                self.export_mp4(&request, &destination)?;
+            }
+        }
+
+        job.status = ExportStatus::Complete;
+        job.progress = 1.0;
+        job.output_path = Some(destination.display().to_string());
+        job.updated_at = timestamp_now()?;
+        let project = self
+            .project
+            .as_mut()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        project.update_export_job(&job)?;
+        self.sync_from_project()?;
+        self.status = format!("Exported {}", destination.display());
+        Ok(())
+    }
+
+    fn sync_from_project(&mut self) -> Result<()> {
+        if let Some(project) = &self.project {
+            self.assets = project.list_assets()?;
+            self.compositions = project.list_compositions()?;
+            self.sequences = project.list_sequences()?;
+            self.export_jobs = project.list_export_jobs()?;
+            self.derived_artifacts = project.list_derived_artifacts()?;
+            self.waveforms = self
+                .derived_artifacts
+                .iter()
+                .filter(|artifact| artifact.artifact_kind == "waveform_summary")
+                .filter_map(|artifact| {
+                    load_waveform_summary(&project.derived_artifact_full_path(artifact))
+                        .ok()
+                        .map(|summary| (artifact.source_asset_id.clone(), summary))
+                })
+                .collect();
+        } else {
+            self.assets.clear();
+            self.compositions.clear();
+            self.sequences.clear();
+            self.export_jobs.clear();
+            self.derived_artifacts.clear();
+            self.waveforms.clear();
+        }
+        self.preview_dirty = true;
+        Ok(())
+    }
+
+    fn reset_transport(&mut self) {
+        self.is_playing = false;
+        self.last_playback_tick = None;
+        self.transport_playhead_seconds = self
+            .active_sequence()
+            .map(|sequence| sequence.timeline.playhead_seconds);
+    }
+
+    fn export_mp4(&mut self, request: &RenderRequest, destination: &std::path::Path) -> Result<()> {
+        if request.time.source_kind != RenderSourceKind::Temporal {
+            return Err(anyhow!(
+                "MP4 export currently requires a temporal/video source"
+            ));
+        }
+
+        let project = self
+            .project
+            .as_ref()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        let fps = request
+            .sequence
+            .as_ref()
+            .map(|sequence| sequence.frame_rate)
+            .unwrap_or(request.composition.output_defaults.fps)
+            .max(1);
+        let duration_seconds = request
+            .sequence
+            .as_ref()
+            .map(|sequence| sequence.duration_seconds.max(1.0 / fps as f32))
+            .unwrap_or_else(|| {
+                self.assets
+                    .iter()
+                    .find(|asset| asset.kind == AssetKind::Video)
+                    .and_then(|asset| asset.metadata.duration_seconds)
+                    .unwrap_or(1.0)
+            });
+        let frame_count = (duration_seconds * fps as f32).ceil().max(1.0) as u32;
+        let frame_dir = project.directories.cache.join("mp4_frames");
+        fs::create_dir_all(&frame_dir)
+            .with_context(|| format!("failed to create {}", frame_dir.display()))?;
+        for existing in fs::read_dir(&frame_dir)? {
+            let existing = existing?;
+            if existing
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                let _ = fs::remove_file(existing.path());
+            }
+        }
+
+        for frame_index in 0..frame_count {
+            let mut frame_request = request.clone();
+            frame_request.time.frame_index = frame_index as u64;
+            frame_request.time.time_seconds = frame_index as f32 / fps as f32;
+            frame_request.outputs = RenderOutputs::export_image();
+            let result = self.renderer.render(&frame_request)?;
+            let image = result.image.ok_or_else(|| {
+                anyhow!("renderer did not produce an image for frame {frame_index}")
+            })?;
+            let frame_path = frame_dir.join(format!("frame_{frame_index:06}.png"));
+            image
+                .save(&frame_path)
+                .with_context(|| format!("failed to save {}", frame_path.display()))?;
+            self.persist_generated_artifacts(&frame_request.composition, &result.artifacts)?;
+        }
+
+        let audio_source = self.primary_video_asset_path();
+        encode_png_sequence_to_mp4(
+            &frame_dir.join("frame_%06d.png"),
+            fps,
+            destination,
+            audio_source.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    fn persist_generated_artifacts(
+        &mut self,
+        composition: &CompositionRecord,
+        artifacts: &[GeneratedArtifact],
+    ) -> Result<()> {
+        if artifacts.is_empty() {
+            return Ok(());
+        }
+        let Some(project) = self.project.as_ref() else {
+            return Ok(());
+        };
+        let source_asset_id = composition
+            .graph
+            .nodes
+            .iter()
+            .find_map(|node| match &node.params {
+                NodeParams::AssetInput(params) => params.asset_id.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| "composition".to_owned());
+        for artifact in artifacts {
+            project.upsert_derived_artifact(&DerivedArtifactRecord {
+                id: format!("artifact_{}", artifact.cache_key),
+                source_asset_id: source_asset_id.clone(),
+                artifact_kind: artifact.artifact_kind.clone(),
+                storage_name: artifact.storage_name.clone(),
+                cache_key: artifact.cache_key.clone(),
+                frame_identity: artifact.frame_identity.clone(),
+                created_at: timestamp_now()?,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn primary_video_asset_path(&self) -> Option<std::path::PathBuf> {
+        let project = self.project.as_ref()?;
+        self.assets
+            .iter()
+            .find(|asset| asset.kind == AssetKind::Video)
+            .map(|asset| project.asset_full_path(asset))
+    }
+
+    fn active_composition(&self) -> Option<CompositionRecord> {
+        let project = self.project.as_ref()?;
+        project
+            .load_composition(&project.document.settings.active_composition_id)
+            .ok()
+    }
+
+    fn active_sequence(&self) -> Option<SequenceRecord> {
+        let project = self.project.as_ref()?;
+        project
+            .load_sequence(&project.document.settings.active_sequence_id)
+            .ok()
+    }
+
+    fn save_composition(&mut self, composition: CompositionRecord) -> Result<()> {
+        let project = self
+            .project
+            .as_mut()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        project.save_composition(&composition)?;
+        self.sync_from_project()?;
+        self.preview_dirty = true;
+        Ok(())
+    }
+
+    fn save_sequence(&mut self, sequence: SequenceRecord) -> Result<()> {
+        let project = self
+            .project
+            .as_mut()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        project.save_sequence(&sequence)?;
+        self.sync_from_project()?;
+        Ok(())
+    }
+
+    fn build_render_request(
+        &self,
+        quality: RenderQuality,
+        outputs: RenderOutputs,
+        interaction_mode: RenderInteractionMode,
+    ) -> Result<RenderRequest> {
+        let project = self
+            .project
+            .as_ref()
+            .ok_or_else(|| anyhow!("no project is open"))?;
+        let composition =
+            project.load_composition(&project.document.settings.active_composition_id)?;
+        let mut sequence = self.active_sequence();
+        let fps = sequence
+            .as_ref()
+            .map(|sequence| sequence.frame_rate as f32)
+            .unwrap_or(composition.output_defaults.fps as f32);
+        let time_seconds = self
+            .transport_playhead_seconds
+            .or_else(|| {
+                sequence
+                    .as_ref()
+                    .map(|sequence| sequence.timeline.playhead_seconds)
+            })
+            .unwrap_or_default();
+        if let Some(sequence) = sequence.as_mut() {
+            sequence.timeline.playhead_seconds = time_seconds;
+        }
+        let frame_index = frame_index_at_time(time_seconds, Some(fps));
+        let referenced_asset_ids = composition
+            .graph
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.params {
+                NodeParams::AssetInput(params) => params.asset_id.clone(),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let source_kind = self
+            .assets
+            .iter()
+            .filter(|asset| referenced_asset_ids.contains(&asset.id))
+            .any(|asset| asset.kind == AssetKind::Video)
+            .then_some(RenderSourceKind::Temporal)
+            .unwrap_or(RenderSourceKind::Still);
+        let assets = self
+            .assets
+            .iter()
+            .map(|asset| {
+                let source_path = project.asset_full_path(asset);
+                let preview_path = project.preview_path_for_asset(asset);
+                RenderAsset {
+                    asset_id: asset.id.clone(),
+                    kind: asset.kind.clone(),
+                    source_path: source_path.clone(),
+                    preview_path: (preview_path != source_path).then_some(preview_path),
+                    content_hash: asset.content_hash.clone(),
+                    metadata: asset.metadata.clone(),
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(RenderRequest {
+            composition,
+            sequence,
+            assets,
+            target: project.document.settings.active_render_target,
+            time: RenderTimeContext {
+                time_seconds,
+                frame_index,
+                source_kind,
+                interaction_mode,
+            },
+            quality,
+            output_size: None,
+            outputs,
+            cache_root: Some(project.directories.cache.clone()),
+            three_d: ThreeDRenderContext {
+                camera: project.document.settings.camera_3d,
+                settings: project
+                    .load_composition(&project.document.settings.active_composition_id)?
+                    .three_d,
+            },
+        })
+    }
+
+    fn refresh_preview(
+        &mut self,
+        ctx: &egui::Context,
+        render_state: Option<&RenderState>,
+    ) -> Result<()> {
+        let interaction_mode = if self.is_playing
+            || self
+                .last_preview_edit
+                .is_some_and(|instant| instant.elapsed() < Duration::from_millis(200))
+        {
+            RenderInteractionMode::Interactive
+        } else {
+            RenderInteractionMode::Settled
+        };
+        let request = match self.build_render_request(
+            RenderQuality::Preview,
+            RenderOutputs::preview(),
+            interaction_mode,
+        ) {
+            Ok(request) => request,
+            Err(_) => {
+                self.clear_preview_surface(render_state);
+                self.preview_dirty = false;
+                return Ok(());
+            }
+        };
+        let result = self.renderer.render(&request)?;
+        self.update_preview_surface(ctx, render_state, result)?;
+        self.preview_dirty = interaction_mode == RenderInteractionMode::Interactive;
+        Ok(())
+    }
+
+    fn ensure_gpu_bridge(&mut self, render_state: Option<&RenderState>) {
+        if self.renderer.is_gpu_active() {
+            return;
+        }
+
+        let Some(render_state) = render_state else {
+            return;
+        };
+
+        if let Err(error) = self.renderer.attach_gpu_bridge(GpuRenderBridge {
+            device: render_state.device.clone(),
+            queue: render_state.queue.clone(),
+            target_format: render_state.target_format,
+        }) {
+            self.status = format!("GPU renderer unavailable, using CPU fallback: {error:#}");
+        } else {
+            self.preview_dirty = true;
+        }
+    }
+
+    fn clear_preview_surface(&mut self, render_state: Option<&RenderState>) {
+        if let Some(PreviewSurface::Gpu { id, .. }) = self.preview_surface.take() {
+            if let Some(render_state) = render_state {
+                render_state.renderer.write().free_texture(&id);
+            }
+        }
+    }
+
+    fn update_preview_surface(
+        &mut self,
+        ctx: &egui::Context,
+        render_state: Option<&RenderState>,
+        result: RenderResult,
+    ) -> Result<()> {
+        self.latest_diagnostics = Some(result.diagnostics.clone());
+        if let Some(composition) = self.active_composition() {
+            self.persist_generated_artifacts(&composition, &result.artifacts)?;
+        }
+        match result.preview {
+            Some(RenderPreview::CpuImage(image)) => {
+                self.clear_preview_surface(render_state);
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                );
+                match self.preview_surface.as_mut() {
+                    Some(PreviewSurface::Cpu(texture)) => {
+                        texture.set(color, TextureOptions::LINEAR);
+                    }
+                    _ => {
+                        self.preview_surface = Some(PreviewSurface::Cpu(ctx.load_texture(
+                            "studio_preview",
+                            color,
+                            TextureOptions::LINEAR,
+                        )));
+                    }
+                }
+            }
+            Some(RenderPreview::GpuTexture(texture)) => {
+                let render_state = render_state.ok_or_else(|| {
+                    anyhow!("GPU preview returned without egui-wgpu render state")
+                })?;
+                let size = Vec2::new(texture.size[0] as f32, texture.size[1] as f32);
+                let id = match self.preview_surface.take() {
+                    Some(PreviewSurface::Gpu { id, .. }) => {
+                        render_state
+                            .renderer
+                            .write()
+                            .update_egui_texture_from_wgpu_texture(
+                                &render_state.device,
+                                &texture.view,
+                                egui_wgpu::wgpu::FilterMode::Linear,
+                                id,
+                            );
+                        id
+                    }
+                    Some(PreviewSurface::Cpu(_)) | None => {
+                        render_state.renderer.write().register_native_texture(
+                            &render_state.device,
+                            &texture.view,
+                            egui_wgpu::wgpu::FilterMode::Linear,
+                        )
+                    }
+                };
+                self.preview_surface = Some(PreviewSurface::Gpu { id, size });
+            }
+            None => self.clear_preview_surface(render_state),
+        }
+
+        Ok(())
+    }
+}
+
+fn export_target_label(target: ExportTarget) -> &'static str {
+    match target {
+        ExportTarget::Png => "PNG",
+        ExportTarget::Mp4 => "MP4",
+        ExportTarget::AsciiText => "ASCII Text",
+        ExportTarget::AsciiHtml => "ASCII HTML",
+    }
+}
+
+fn render_target_label(target: RenderTarget) -> &'static str {
+    match target {
+        RenderTarget::Preview2D => "2D Preview",
+        RenderTarget::Preview3DExtrude => "3D Extrude",
+        RenderTarget::Preview3DParallax => "3D Parallax",
+    }
+}
+
+fn timestamp_now() -> Result<String> {
+    Ok(time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?)
+}
