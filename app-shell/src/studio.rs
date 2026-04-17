@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use egui::{
     Align2, CollapsingHeader, Color32, ComboBox, Direction, FontId, Layout, Pos2, Rect, Sense,
-    Shape, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use egui_wgpu::RenderState;
 use media_core::{
@@ -15,10 +15,10 @@ use platform_win::{
 use project_core::{
     AsciiBackgroundMode, AsciiCharset, AsciiColorMode, AsciiPaletteMode, AssetRecord,
     Camera3DState, CompositionRecord,
-    DerivedArtifactRecord, EdgeSpec, ExportJobRecord, ExportStatus, ExportTarget, GraphDocument,
+    DerivedArtifactRecord, ExportJobRecord, ExportStatus, ExportTarget,
     NodeKind, NodeParams, NodeSpec, PixelSortGateMetric, PixelSortSegmentation,
     PixelSortSortMetric, ProjectHandle, RenderTarget, SequenceRecord, ThreeDPreviewMode,
-    TimelineSourceRef, VideoDepthSampling, default_params_for_kind,
+    TimelineSourceRef, VideoDepthSampling,
 };
 use render_core::{
     GeneratedArtifact, GpuRenderBridge, RenderAsset, RenderDiagnostics, RenderEngine,
@@ -34,7 +34,6 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterTab {
     Viewport,
-    Graph,
     ThreeD,
 }
 
@@ -150,10 +149,7 @@ pub struct StudioState {
     preview_surface: Option<PreviewSurface>,
     preview_dirty: bool,
     selected_tab: CenterTab,
-    selected_node_ids: HashSet<String>,
     selected_clip_id: Option<String>,
-    pending_edge_from: Option<String>,
-    graph_marquee_start: Option<Pos2>,
     timeline_zoom: f32,
     timeline_scroll_seconds: f32,
     is_playing: bool,
@@ -188,10 +184,7 @@ impl StudioState {
             preview_surface: None,
             preview_dirty: false,
             selected_tab: CenterTab::Viewport,
-            selected_node_ids: HashSet::new(),
             selected_clip_id: None,
-            pending_edge_from: None,
-            graph_marquee_start: None,
             timeline_zoom: 1.0,
             timeline_scroll_seconds: 0.0,
             is_playing: false,
@@ -949,25 +942,26 @@ impl StudioState {
             });
 
         ui.separator();
-        ui.heading("Selection");
-        if self.selected_node_ids.is_empty() {
-            ui.small("No node selected. Open the Graph tab and click a node to edit it here.");
-        } else if let Some(mut composition) = self.active_composition() {
-            if let Some(node) = composition
-                .graph
-                .nodes
-                .iter_mut()
-                .find(|node| self.selected_node_ids.contains(&node.id))
-            {
-                ui.label(format!("{:?}", node.kind));
-                ui.small(&node.id);
-                ui.small(node_kind_help(node.kind));
-                if self.node_inspector(ui, node) {
-                    if let Err(error) = self.save_composition(composition) {
-                        self.status = format!("Failed to save node edits: {error:#}");
+        ui.heading("Effects");
+        if let Some(mut composition) = self.active_composition() {
+            let mut any_changed = false;
+            for node in composition.graph.nodes.iter_mut() {
+                ui.group(|ui| {
+                    ui.label(format!("{:?}", node.kind));
+                    ui.small(node_kind_help(node.kind));
+                    if self.node_inspector(ui, node) {
+                        any_changed = true;
                     }
+                });
+                ui.add_space(4.0);
+            }
+            if any_changed {
+                if let Err(error) = self.save_composition(composition) {
+                    self.status = format!("Failed to save edits: {error:#}");
                 }
             }
+        } else {
+            ui.small("Open a file to start editing effects.");
         }
 
         ui.separator();
@@ -1285,8 +1279,6 @@ impl StudioState {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.selected_tab, CenterTab::Viewport, "Viewport")
                 .on_hover_text("Main image or video preview using the shared render pipeline.");
-            ui.selectable_value(&mut self.selected_tab, CenterTab::Graph, "Graph")
-                .on_hover_text("Build and tweak the effect stack as connected nodes.");
             ui.selectable_value(&mut self.selected_tab, CenterTab::ThreeD, "3D")
                 .on_hover_text("Depth-based 3D preview and camera controls.");
         });
@@ -1294,7 +1286,6 @@ impl StudioState {
 
         match self.selected_tab {
             CenterTab::Viewport => self.viewport_panel(ui),
-            CenterTab::Graph => self.graph_panel(ui),
             CenterTab::ThreeD => self.three_d_panel(ui),
         }
     }
@@ -1517,233 +1508,6 @@ impl StudioState {
         self.viewport_panel(ui);
     }
 
-    fn graph_panel(&mut self, ui: &mut Ui) {
-        let Some(mut composition) = self.active_composition() else {
-            ui.centered_and_justified(|ui| {
-                ui.label("Open a project to edit the graph.");
-            });
-            return;
-        };
-
-        let mut changed = false;
-        ui.small("Click a node to edit it in the Inspector. Add only the effects you need; everything else can stay out of the way.");
-        ui.horizontal(|ui| {
-            for kind in [
-                NodeKind::PixelSort,
-                NodeKind::Ascii,
-                NodeKind::ChromaticShift,
-                NodeKind::Streak,
-                NodeKind::Glitch,
-            ] {
-                if ui
-                    .button(format!("Add {:?}", kind))
-                    .on_hover_text(node_kind_help(kind))
-                    .clicked()
-                {
-                    composition.graph.nodes.push(NodeSpec {
-                        id: format!("node_{}", composition.graph.nodes.len() + 1),
-                        kind,
-                        params: default_params_for_kind(kind),
-                        enabled: true,
-                        position: [220.0 + composition.graph.nodes.len() as f32 * 24.0, 220.0],
-                    });
-                    changed = true;
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 8.0, Color32::from_rgb(18, 20, 26));
-        painter.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, Color32::from_rgb(45, 48, 60)),
-            egui::StrokeKind::Outside,
-        );
-
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if response.hovered() && scroll.abs() > f32::EPSILON {
-            composition.graph.view.zoom =
-                (composition.graph.view.zoom * (1.0 + scroll * 0.0015)).clamp(0.35, 2.5);
-            changed = true;
-        }
-
-        if response.dragged_by(egui::PointerButton::Middle) {
-            let delta = response.drag_delta();
-            composition.graph.view.pan_x += delta.x;
-            composition.graph.view.pan_y += delta.y;
-            changed = true;
-        }
-
-        let to_screen = |point: [f32; 2], graph: &GraphDocument| -> Pos2 {
-            Pos2::new(
-                rect.left() + graph.view.pan_x + point[0] * graph.view.zoom,
-                rect.top() + graph.view.pan_y + point[1] * graph.view.zoom,
-            )
-        };
-
-        for edge in &composition.graph.edges {
-            if let (Some(from), Some(to)) = (
-                composition
-                    .graph
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == edge.from_node),
-                composition
-                    .graph
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == edge.to_node),
-            ) {
-                let from_pos =
-                    to_screen(from.position, &composition.graph) + Vec2::new(140.0, 28.0);
-                let to_pos = to_screen(to.position, &composition.graph) + Vec2::new(0.0, 28.0);
-                painter.add(Shape::line_segment(
-                    [from_pos, to_pos],
-                    Stroke::new(2.0, Color32::from_rgb(120, 190, 255)),
-                ));
-            }
-        }
-
-        let mut marquee_rect = None;
-        if response.drag_started_by(egui::PointerButton::Primary) {
-            self.graph_marquee_start = ui.input(|input| input.pointer.interact_pos());
-        }
-        if let Some(start) = self.graph_marquee_start {
-            if let Some(current) = ui.input(|input| input.pointer.interact_pos()) {
-                marquee_rect = Some(Rect::from_two_pos(start, current));
-                painter.rect_stroke(
-                    marquee_rect.unwrap(),
-                    4.0,
-                    Stroke::new(1.0, Color32::from_rgb(120, 190, 255)),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if response.drag_stopped() {
-                if let Some(selection_rect) = marquee_rect {
-                    self.selected_node_ids = composition
-                        .graph
-                        .nodes
-                        .iter()
-                        .filter(|node| {
-                            let node_rect = Rect::from_min_size(
-                                to_screen(node.position, &composition.graph),
-                                Vec2::new(140.0, 56.0),
-                            );
-                            selection_rect.intersects(node_rect)
-                        })
-                        .map(|node| node.id.clone())
-                        .collect();
-                }
-                self.graph_marquee_start = None;
-            }
-        }
-
-        let graph_view = composition.graph.view;
-        for node in &mut composition.graph.nodes {
-            let node_rect = Rect::from_min_size(
-                Pos2::new(
-                    rect.left() + graph_view.pan_x + node.position[0] * graph_view.zoom,
-                    rect.top() + graph_view.pan_y + node.position[1] * graph_view.zoom,
-                ),
-                Vec2::new(140.0, 56.0),
-            );
-            let id = ui.make_persistent_id(("node", node.id.clone()));
-            let node_response = ui.interact(node_rect, id, Sense::click_and_drag());
-
-            if node_response.clicked() {
-                self.selected_node_ids.clear();
-                self.selected_node_ids.insert(node.id.clone());
-            }
-
-            if node_response.dragged() {
-                let delta = node_response.drag_delta() / composition.graph.view.zoom;
-                node.position[0] += delta.x;
-                node.position[1] += delta.y;
-                changed = true;
-            }
-
-            let fill = if self.selected_node_ids.contains(&node.id) {
-                Color32::from_rgb(56, 82, 122)
-            } else {
-                Color32::from_rgb(36, 40, 52)
-            };
-            painter.rect_filled(node_rect, 8.0, fill);
-            painter.rect_stroke(
-                node_rect,
-                8.0,
-                Stroke::new(1.0, Color32::from_rgb(120, 130, 150)),
-                egui::StrokeKind::Outside,
-            );
-            painter.text(
-                node_rect.left_top() + Vec2::new(10.0, 10.0),
-                Align2::LEFT_TOP,
-                format!("{:?}", node.kind),
-                FontId::proportional(16.0),
-                Color32::WHITE,
-            );
-            painter.text(
-                node_rect.left_bottom() + Vec2::new(10.0, -10.0),
-                Align2::LEFT_BOTTOM,
-                &node.id,
-                FontId::monospace(11.0),
-                Color32::from_rgb(190, 200, 220),
-            );
-
-            let input_anchor = Rect::from_center_size(
-                node_rect.left_center() + Vec2::new(0.0, 0.0),
-                Vec2::splat(12.0),
-            );
-            let output_anchor = Rect::from_center_size(node_rect.right_center(), Vec2::splat(12.0));
-            painter.circle_filled(input_anchor.center(), 5.0, Color32::from_rgb(255, 211, 94));
-            painter.circle_filled(
-                output_anchor.center(),
-                5.0,
-                Color32::from_rgb(120, 190, 255),
-            );
-
-            if ui
-                .interact(
-                    input_anchor,
-                    ui.make_persistent_id(("node-input", node.id.clone())),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                if let Some(from_node) = self.pending_edge_from.take() {
-                    if from_node != node.id {
-                        composition.graph.edges.push(EdgeSpec {
-                            from_node,
-                            from_socket: "image".to_owned(),
-                            to_node: node.id.clone(),
-                            to_socket: "image".to_owned(),
-                        });
-                        changed = true;
-                    }
-                }
-            }
-
-            if ui
-                .interact(
-                    output_anchor,
-                    ui.make_persistent_id(("node-output", node.id.clone())),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                self.pending_edge_from = Some(node.id.clone());
-            }
-        }
-
-        if changed {
-            if let Err(error) = self.save_composition(composition) {
-                self.status = format!("Failed to save graph edits: {error:#}");
-            }
-        }
-    }
-
     fn timeline_panel(&mut self, ui: &mut Ui) {
         let Some(mut sequence) = self.active_sequence() else {
             ui.centered_and_justified(|ui| {
@@ -1931,7 +1695,6 @@ impl StudioState {
             .ok_or_else(|| anyhow!("no project is open"))?;
         let asset = project.import_asset(&source)?;
         self.sync_from_project()?;
-        self.selected_node_ids.clear();
         self.status = format!("Imported {}", asset.source_file_name);
         Ok(())
     }
@@ -2090,9 +1853,7 @@ impl StudioState {
         self.sync_from_project()?;
         self.reset_transport();
         self.depth_prep = None;
-        self.selected_node_ids.clear();
         self.selected_clip_id = None;
-        self.pending_edge_from = None;
         self.status = status;
         Ok(())
     }
