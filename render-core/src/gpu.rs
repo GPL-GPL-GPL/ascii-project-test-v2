@@ -2,13 +2,13 @@ use crate::cpu::{
     ascii_ramp, direction_pixels, direction_step, is_vertical, normalize_output_size,
 };
 use crate::{
-    CompiledGraph, GpuPreviewTexture, RenderError, RenderPreview, RenderRequest, RenderResult,
-    RendererBackend, compile_graph, effective_output_size, primary_input_node_id,
+    CompiledGraph, DepthPrepResult, GpuPreviewTexture, RenderError, RenderPreview, RenderRequest,
+    RenderResult, RendererBackend, compile_graph, effective_output_size, primary_input_node_id,
 };
 use anyhow::{Context, Result, anyhow};
 use font8x8::{BASIC_FONTS, UnicodeFonts};
-use image::{GrayImage, Rgba, RgbaImage, imageops::blur};
-use media_core::{AssetKind, ExtractedFrame, extract_video_frame_cached};
+use image::{DynamicImage, GrayImage, Rgba, RgbaImage, imageops::blur};
+use media_core::{AssetKind, resolve_video_frame_cached};
 use ml_core::{
     CachePolicy, DepthArtifact, DepthInferenceRequest, DepthModelSpec, DepthProvider,
     HybridDepthProvider, artifact_to_image,
@@ -17,7 +17,11 @@ use project_core::{
     AsciiColorMode, AsciiParams, GlitchParams, NodeKind, NodeParams, PixelSortGateMetric,
     PixelSortParams, PixelSortSortMetric, RenderTarget,
 };
-use std::{collections::HashMap, fs, sync::mpsc};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    sync::mpsc,
+};
 
 const IMAGE_EFFECTS_WGSL: &str = include_str!("shaders/image_effects.wgsl");
 const ASCII_EFFECTS_WGSL: &str = include_str!("shaders/ascii_effects.wgsl");
@@ -25,6 +29,7 @@ const DEPTH_3D_WGSL: &str = include_str!("shaders/depth_3d.wgsl");
 const GPU_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const PARAM_WORDS: usize = 16;
 const MAX_PIXEL_SORT_SPAN: u32 = 256;
+const DEPTH_TEXTURE_CACHE_LIMIT: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct GpuRenderBridge {
@@ -151,6 +156,8 @@ pub struct GpuRenderer {
     glyph_rows_buffer: wgpu::Buffer,
     texture_pool: TexturePool,
     depth_cache: HashMap<String, DepthArtifact>,
+    depth_texture_cache: HashMap<String, GpuImage>,
+    depth_texture_order: VecDeque<String>,
     depth_provider: HybridDepthProvider,
 }
 
@@ -177,12 +184,67 @@ impl GpuRenderer {
             glyph_rows_buffer,
             texture_pool: TexturePool::default(),
             depth_cache: HashMap::new(),
+            depth_texture_cache: HashMap::new(),
+            depth_texture_order: VecDeque::new(),
             depth_provider: HybridDepthProvider::new(DepthModelSpec {
                 model_id: "depth-small".to_owned(),
                 model_path: None,
                 provider_preference: Some("directml".to_owned()),
             }),
         })
+    }
+
+    fn touch_depth_texture(&mut self, cache_key: &str) {
+        if let Some(index) = self
+            .depth_texture_order
+            .iter()
+            .position(|existing| existing == cache_key)
+        {
+            self.depth_texture_order.remove(index);
+        }
+        self.depth_texture_order.push_back(cache_key.to_owned());
+    }
+
+    fn ensure_depth_texture_cached(
+        &mut self,
+        artifact: &DepthArtifact,
+        smoothing: f32,
+    ) -> Result<String> {
+        let smoothing_bucket = (smoothing.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let texture_key = format!("{}:{smoothing_bucket}", artifact.cache_key);
+        if self.depth_texture_cache.contains_key(&texture_key) {
+            self.touch_depth_texture(&texture_key);
+            return Ok(texture_key);
+        }
+
+        let depth_image = if smoothing <= f32::EPSILON {
+            artifact_to_image(artifact)
+        } else {
+            blur(&artifact_to_image(artifact), smoothing * 6.0)
+        };
+        let depth_texture = upload_gray_texture(
+            &self.device,
+            &self.queue,
+            &depth_image,
+            "render_core_depth_cached",
+        );
+        self.depth_texture_cache
+            .insert(texture_key.clone(), depth_texture);
+        self.touch_depth_texture(&texture_key);
+
+        while self.depth_texture_cache.len() > DEPTH_TEXTURE_CACHE_LIMIT {
+            let Some(oldest_key) = self.depth_texture_order.pop_front() else {
+                break;
+            };
+            if oldest_key != texture_key {
+                self.depth_texture_cache.remove(&oldest_key);
+                continue;
+            }
+            self.depth_texture_order.push_back(oldest_key);
+            break;
+        }
+
+        Ok(texture_key)
     }
 
     fn render_image_effect(
@@ -443,6 +505,63 @@ impl GpuRenderer {
         }
         self.queue.submit(Some(encoder.finish()));
     }
+
+    pub fn prepare_depth_frame(
+        &mut self,
+        request: &RenderRequest,
+        frame_index: u64,
+    ) -> Result<DepthPrepResult> {
+        let prep_started = std::time::Instant::now();
+        let asset = primary_temporal_asset(request)
+            .ok_or_else(|| anyhow!("depth prep requires a referenced video asset"))?;
+        let fps = asset
+            .metadata
+            .frame_rate
+            .or_else(|| {
+                request
+                    .sequence
+                    .as_ref()
+                    .map(|sequence| sequence.frame_rate as f32)
+            })
+            .unwrap_or(request.composition.output_defaults.fps as f32)
+            .max(1.0);
+        let mut prep_request = request.clone();
+        prep_request.time.frame_index = frame_index;
+        prep_request.time.time_seconds = frame_index as f32 / fps;
+        prep_request.time.interaction_mode = crate::RenderInteractionMode::Export;
+        prep_request.quality = crate::RenderQuality::Final;
+        prep_request.output_size = Some((
+            prep_request.composition.output_defaults.width.max(1),
+            prep_request.composition.output_defaults.height.max(1),
+        ));
+
+        let resolved = resolve_asset_frame(
+            asset,
+            &prep_request,
+            (
+                prep_request.composition.output_defaults.width,
+                prep_request.composition.output_defaults.height,
+            ),
+        )?;
+        let (artifact, cache_hit, _) = resolve_depth_artifact_gpu(
+            self,
+            &prep_request,
+            &resolved.image,
+            Some(asset.content_hash.clone()),
+            Some(resolved.frame_identity.clone()),
+        )?;
+        let _ = self.ensure_depth_texture_cached(
+            &artifact,
+            prep_request.three_d.settings.depth_smoothing,
+        )?;
+        Ok(DepthPrepResult {
+            frame_index,
+            frame_identity: Some(resolved.frame_identity),
+            cache_hit,
+            depth_backend: Some(artifact.backend_kind),
+            frame_ms: prep_started.elapsed().as_secs_f32() * 1000.0,
+        })
+    }
 }
 
 impl RendererBackend for GpuRenderer {
@@ -466,6 +585,11 @@ impl RendererBackend for GpuRenderer {
         let mut latest_ascii_capture = None;
         let mut resolved_frame_identity = None;
         let mut resolved_preview_source = None;
+        let mut resolved_source_hash = None;
+        let mut resolved_depth_source_image = None;
+        let mut resolved_decode_ms = None;
+        let mut resolved_frame_cache_hit_rate = None;
+        let mut resolved_frame_cache_hit = None;
         let mut artifacts = Vec::new();
 
         for node in &compiled.ordered_nodes {
@@ -479,6 +603,11 @@ impl RendererBackend for GpuRenderer {
                         .ok_or_else(|| RenderError::MissingAsset(asset_id.to_owned()))?;
                     let resolved = resolve_asset_frame(asset, request, output_size)?;
                     resolved_frame_identity = Some(resolved.frame_identity.clone());
+                    resolved_source_hash = Some(resolved.source_hash.clone());
+                    resolved_depth_source_image = Some(resolved.image.clone());
+                    resolved_decode_ms = resolved.decode_ms;
+                    resolved_frame_cache_hit_rate = resolved.frame_cache_hit_rate;
+                    resolved_frame_cache_hit = resolved.frame_cache_hit;
                     resolved_preview_source = Some(
                         asset
                             .preview_source_label(request.time.interaction_mode)
@@ -663,6 +792,9 @@ impl RendererBackend for GpuRenderer {
             interaction_mode: request.time.interaction_mode,
             preview_source: resolved_preview_source,
             frame_identity: resolved_frame_identity.clone(),
+            decode_ms: resolved_decode_ms,
+            frame_cache_hit_rate: resolved_frame_cache_hit_rate,
+            frame_cache_hit: resolved_frame_cache_hit,
             ..crate::RenderDiagnostics::default()
         };
 
@@ -674,11 +806,14 @@ impl RendererBackend for GpuRenderer {
                 .as_ref()
                 .map(|path| path.display().to_string());
 
-            let color_readback = download_image(&self.device, &self.queue, &final_image)?;
+            let depth_source_image = resolved_depth_source_image
+                .as_ref()
+                .ok_or_else(|| anyhow!("3D preview requires a resolved source frame"))?;
             let (depth_artifact, cache_hit, storage_name) = resolve_depth_artifact_gpu(
                 self,
                 request,
-                &color_readback,
+                depth_source_image,
+                resolved_source_hash.clone(),
                 resolved_frame_identity.clone(),
             )?;
             diagnostics.depth_backend = Some(depth_artifact.backend_kind);
@@ -686,17 +821,19 @@ impl RendererBackend for GpuRenderer {
             diagnostics.depth_cache_hit = cache_hit;
             diagnostics.depth_frame_identity = resolved_frame_identity.clone();
 
-            let depth_image = blur(
-                &artifact_to_image(&depth_artifact),
-                request.three_d.settings.depth_smoothing.max(0.0) * 6.0,
-            );
-            let depth_texture =
-                upload_gray_texture(&self.device, &self.queue, &depth_image, "render_core_depth");
+            let depth_texture_key = self.ensure_depth_texture_cached(
+                &depth_artifact,
+                request.three_d.settings.depth_smoothing,
+            )?;
             let output = self.texture_pool.acquire(
                 &self.device,
                 (final_image.width, final_image.height),
                 "render_core_3d_output",
             );
+            let depth_texture = self
+                .depth_texture_cache
+                .get(&depth_texture_key)
+                .ok_or_else(|| anyhow!("cached depth texture {depth_texture_key} is missing"))?;
             let words = depth_3d_param_words(final_image.width, final_image.height, request);
             let pipeline = match request.target {
                 RenderTarget::Preview3DExtrude => &self.depth_3d_pipelines.extrude,
@@ -712,7 +849,6 @@ impl RendererBackend for GpuRenderer {
                 "render_core_depth_3d",
             );
             self.texture_pool.release(final_image);
-            self.texture_pool.release(depth_texture);
             final_size = output.size();
             final_image = output;
             artifacts.push(crate::GeneratedArtifact {
@@ -769,6 +905,10 @@ struct ResolvedGpuAssetFrame {
     image: RgbaImage,
     frame_identity: String,
     artifact_hint: Option<crate::GeneratedArtifact>,
+    source_hash: String,
+    decode_ms: Option<f32>,
+    frame_cache_hit_rate: Option<f32>,
+    frame_cache_hit: Option<bool>,
 }
 
 fn resolve_asset_frame(
@@ -788,6 +928,10 @@ fn resolve_asset_frame(
                 image: normalize_output_size(image, output_size.0, output_size.1),
                 frame_identity: "still:0".to_owned(),
                 artifact_hint: None,
+                source_hash: asset.content_hash.clone(),
+                decode_ms: None,
+                frame_cache_hit_rate: None,
+                frame_cache_hit: None,
             })
         }
         AssetKind::Video => {
@@ -796,32 +940,27 @@ fn resolve_asset_frame(
                     .join("ascii-project-test-v2")
                     .join("frames")
             });
-            let ExtractedFrame {
-                frame_identity,
-                path,
-            } = extract_video_frame_cached(
+            let resolved = resolve_video_frame_cached(
                 asset.path_for_interaction(request.time.interaction_mode),
+                asset.preview_source_label(request.time.interaction_mode),
                 &asset.content_hash,
                 request.time.time_seconds,
                 asset.metadata.frame_rate,
-                &cache_root.join("video_frames"),
+                asset.metadata.width.zip(asset.metadata.height),
+                &cache_root,
             )?;
-            let image = image::open(&path)
-                .with_context(|| format!("failed to open extracted frame {}", path.display()))?;
-            let storage_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("frame.png")
-                .to_owned();
             Ok(ResolvedGpuAssetFrame {
-                image: normalize_output_size(image, output_size.0, output_size.1),
-                frame_identity: frame_identity.clone(),
-                artifact_hint: Some(crate::GeneratedArtifact {
-                    artifact_kind: "video_frame".to_owned(),
-                    storage_name: format!("cache/video_frames/{storage_name}"),
-                    cache_key: hash_payload(&["video-frame", &asset.content_hash, &frame_identity]),
-                    frame_identity: Some(frame_identity),
-                }),
+                image: normalize_output_size(
+                    DynamicImage::ImageRgba8(resolved.image.clone()),
+                    output_size.0,
+                    output_size.1,
+                ),
+                frame_identity: resolved.frame_identity.clone(),
+                artifact_hint: None,
+                source_hash: asset.content_hash.clone(),
+                decode_ms: Some(resolved.decode_ms),
+                frame_cache_hit_rate: Some(resolved.cache_hit_rate),
+                frame_cache_hit: Some(resolved.cache_hit),
             })
         }
         _ => Ok(ResolvedGpuAssetFrame {
@@ -832,6 +971,10 @@ fn resolve_asset_frame(
             ),
             frame_identity: "still:0".to_owned(),
             artifact_hint: None,
+            source_hash: asset.content_hash.clone(),
+            decode_ms: None,
+            frame_cache_hit_rate: None,
+            frame_cache_hit: None,
         }),
     }
 }
@@ -840,10 +983,12 @@ fn resolve_depth_artifact_gpu(
     renderer: &mut GpuRenderer,
     request: &RenderRequest,
     image: &RgbaImage,
+    source_hash: Option<String>,
     frame_identity: Option<String>,
 ) -> Result<(DepthArtifact, bool, String)> {
     let runtime_summary = renderer.depth_provider.runtime_summary();
-    let source_hash = blake3::hash(image.as_raw()).to_hex().to_string();
+    let source_hash =
+        source_hash.unwrap_or_else(|| blake3::hash(image.as_raw()).to_hex().to_string());
     let depth_request = DepthInferenceRequest {
         asset_id: request
             .assets
@@ -907,6 +1052,22 @@ fn resolve_depth_artifact_gpu(
         .with_context(|| format!("failed to save depth cache {}", storage_path.display()))?;
     renderer.depth_cache.insert(cache_key, artifact.clone());
     Ok((artifact, false, format!("cache/{storage_name}")))
+}
+
+fn primary_temporal_asset<'a>(request: &'a RenderRequest) -> Option<&'a crate::RenderAsset> {
+    let referenced_asset_ids = request
+        .composition
+        .graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.params {
+            NodeParams::AssetInput(params) => params.asset_id.as_deref(),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    request.assets.iter().find(|asset| {
+        referenced_asset_ids.contains(asset.asset_id.as_str()) && asset.kind == AssetKind::Video
+    })
 }
 
 fn blank_canvas_image(size: (u32, u32)) -> RgbaImage {
@@ -1238,15 +1399,6 @@ fn depth_3d_param_words(width: u32, height: u32, request: &RenderRequest) -> [u3
     words[10] = settings.temporal_smoothing.to_bits();
     words[11] = settings.depth_smoothing.to_bits();
     words
-}
-
-fn hash_payload(parts: &[&str]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for part in parts {
-        hasher.update(part.as_bytes());
-        hasher.update(&[0]);
-    }
-    hasher.finalize().to_hex().to_string()
 }
 
 fn pixel_sort_param_words(width: u32, height: u32, params: &PixelSortParams) -> [u32; PARAM_WORDS] {

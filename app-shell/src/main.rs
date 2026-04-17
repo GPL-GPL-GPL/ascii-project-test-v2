@@ -5,7 +5,7 @@ use egui::ViewportId;
 use egui_wgpu::{RendererOptions, WgpuConfiguration, winit::Painter};
 use egui_winit::{State as EguiWinitState, pixels_per_point};
 use platform_win::ensure_windows_runtime;
-use std::{num::NonZeroU32, sync::Arc};
+use std::{num::NonZeroU32, sync::Arc, time::Instant};
 use studio::StudioState;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -13,7 +13,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
 
@@ -72,7 +72,10 @@ impl NativeStudioApp {
 
         let mut painter = pollster::block_on(Painter::new(
             self.egui_ctx.clone(),
-            WgpuConfiguration::default(),
+            WgpuConfiguration {
+                desired_maximum_frame_latency: Some(1),
+                ..WgpuConfiguration::default()
+            },
             false,
             RendererOptions::default(),
         ));
@@ -112,6 +115,7 @@ impl NativeStudioApp {
 
         let ppp = pixels_per_point(&self.egui_ctx, window.as_ref());
         let clipped_primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
+        let present_start = Instant::now();
         let _vsync = painter.paint_and_update_textures(
             ViewportId::ROOT,
             ppp,
@@ -120,6 +124,8 @@ impl NativeStudioApp {
             &full_output.textures_delta,
             vec![],
         );
+        self.studio
+            .note_present_timing(present_start.elapsed().as_secs_f32() * 1000.0);
     }
 }
 
@@ -169,9 +175,15 @@ impl ApplicationHandler for NativeStudioApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(ControlFlow::Wait);
         if let Some(window) = &self.window {
-            window.request_redraw();
+            if self.studio.should_request_redraw() {
+                event_loop.set_control_flow(ControlFlow::Poll);
+                window.request_redraw();
+            } else if let Some(deadline) = self.studio.next_redraw_deadline() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
-    CompiledGraph, GeneratedArtifact, RenderDiagnostics, RenderPreview, RenderRequest,
-    RenderResult, RenderSourceKind, RendererBackend, compile_graph, effective_output_size,
-    primary_input_node_id,
+    CompiledGraph, DepthPrepResult, GeneratedArtifact, RenderDiagnostics, RenderPreview,
+    RenderRequest, RenderResult, RenderSourceKind, RendererBackend, compile_graph,
+    effective_output_size, primary_input_node_id,
 };
 use anyhow::{Context, Result, anyhow};
 use font8x8::{BASIC_FONTS, UnicodeFonts};
@@ -9,7 +9,7 @@ use image::{
     DynamicImage, ImageBuffer, Pixel, Rgba, RgbaImage,
     imageops::{FilterType, blur, resize},
 };
-use media_core::{AssetKind, ExtractedFrame, extract_video_frame_cached};
+use media_core::{AssetKind, resolve_video_frame_cached};
 use ml_core::{
     CachePolicy, DepthArtifact, DepthInferenceRequest, DepthModelSpec, DepthProvider,
     HybridDepthProvider, artifact_to_image, image_to_artifact,
@@ -35,6 +35,9 @@ struct ResolvedAssetFrame {
     frame_identity: String,
     source_hash: String,
     artifact_hint: Option<GeneratedArtifact>,
+    decode_ms: Option<f32>,
+    frame_cache_hit_rate: Option<f32>,
+    frame_cache_hit: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -55,6 +58,69 @@ impl Default for CpuRenderer {
                 provider_preference: Some("directml".to_owned()),
             }),
         }
+    }
+}
+
+impl CpuRenderer {
+    pub fn prepare_depth_frame(
+        &mut self,
+        request: &RenderRequest,
+        frame_index: u64,
+    ) -> Result<DepthPrepResult> {
+        let prep_started = std::time::Instant::now();
+        let asset = primary_temporal_asset(request)
+            .ok_or_else(|| anyhow!("depth prep requires a referenced video asset"))?;
+        let fps = asset
+            .metadata
+            .frame_rate
+            .or_else(|| {
+                request
+                    .sequence
+                    .as_ref()
+                    .map(|sequence| sequence.frame_rate as f32)
+            })
+            .unwrap_or(request.composition.output_defaults.fps as f32)
+            .max(1.0);
+        let mut prep_request = request.clone();
+        prep_request.time.frame_index = frame_index;
+        prep_request.time.time_seconds = frame_index as f32 / fps;
+        prep_request.time.interaction_mode = crate::RenderInteractionMode::Export;
+        prep_request.quality = crate::RenderQuality::Final;
+        prep_request.output_size = Some((
+            prep_request.composition.output_defaults.width.max(1),
+            prep_request.composition.output_defaults.height.max(1),
+        ));
+
+        let resolved = resolve_render_asset(
+            asset,
+            &prep_request,
+            (
+                prep_request.composition.output_defaults.width,
+                prep_request.composition.output_defaults.height,
+            ),
+        )?;
+        let depth_request = DepthInferenceRequest {
+            asset_id: asset.asset_id.clone(),
+            source_hash: asset.content_hash.clone(),
+            frame_identity: Some(resolved.frame_identity.clone()),
+            model_id: prep_request.three_d.settings.depth_model_id.clone(),
+            settings_json: serde_json::json!({
+                "depth_strength": prep_request.three_d.settings.depth_strength,
+                "depth_smoothing": prep_request.three_d.settings.depth_smoothing,
+                "temporal_smoothing": prep_request.three_d.settings.temporal_smoothing,
+            })
+            .to_string(),
+            cache_policy: CachePolicy::PreferCache,
+        };
+        let (artifact, cache_hit, _) =
+            resolve_depth_artifact(self, &prep_request, &depth_request, &resolved.image)?;
+        Ok(DepthPrepResult {
+            frame_index,
+            frame_identity: Some(resolved.frame_identity),
+            cache_hit,
+            depth_backend: Some(artifact.backend_kind),
+            frame_ms: prep_started.elapsed().as_secs_f32() * 1000.0,
+        })
     }
 }
 
@@ -89,6 +155,9 @@ fn execute_cpu_graph(
     let mut resolved_frame_identity = None;
     let mut resolved_source_hash = None;
     let mut resolved_preview_source = None;
+    let mut resolved_decode_ms = None;
+    let mut resolved_frame_cache_hit_rate = None;
+    let mut resolved_frame_cache_hit = None;
     let mut artifacts = Vec::<GeneratedArtifact>::new();
 
     for node in &compiled.ordered_nodes {
@@ -129,6 +198,9 @@ fn execute_cpu_graph(
                     let resolved = resolve_render_asset(asset, request, output_size)?;
                     resolved_frame_identity = Some(resolved.frame_identity.clone());
                     resolved_source_hash = Some(resolved.source_hash.clone());
+                    resolved_decode_ms = resolved.decode_ms;
+                    resolved_frame_cache_hit_rate = resolved.frame_cache_hit_rate;
+                    resolved_frame_cache_hit = resolved.frame_cache_hit;
                     if let Some(artifact) = resolved.artifact_hint.clone() {
                         artifacts.push(artifact);
                     }
@@ -270,6 +342,9 @@ fn execute_cpu_graph(
         resolved_source_hash,
         resolved_frame_identity,
         resolved_preview_source,
+        resolved_decode_ms,
+        resolved_frame_cache_hit_rate,
+        resolved_frame_cache_hit,
     )?;
     if let Some(artifact) = depth_artifact {
         artifacts.push(artifact);
@@ -353,6 +428,9 @@ fn resolve_render_asset(
                 frame_identity: "still:0".to_owned(),
                 source_hash: asset.content_hash.clone(),
                 artifact_hint: None,
+                decode_ms: None,
+                frame_cache_hit_rate: None,
+                frame_cache_hit: None,
             })
         }
         AssetKind::Video => {
@@ -362,34 +440,28 @@ fn resolve_render_asset(
                     .join("ascii-project-test-v2")
                     .join("frames")
             });
-            let ExtractedFrame {
-                frame_identity,
-                path,
-            } = extract_video_frame_cached(
+            let resolved = resolve_video_frame_cached(
                 selected_path,
+                asset.preview_source_label(request.time.interaction_mode),
                 &asset.content_hash,
                 request.time.time_seconds,
                 asset.metadata.frame_rate,
-                &cache_root.join("video_frames"),
+                asset.metadata.width.zip(asset.metadata.height),
+                &cache_root,
             )?;
-            let image = image::open(&path)
-                .with_context(|| format!("failed to open extracted frame {}", path.display()))?;
-            let normalized = normalize_output_size(image, output_size.0, output_size.1);
-            let storage_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("frame.png")
-                .to_owned();
+            let normalized = normalize_output_size(
+                DynamicImage::ImageRgba8(resolved.image.clone()),
+                output_size.0,
+                output_size.1,
+            );
             Ok(ResolvedAssetFrame {
                 image: normalized,
-                frame_identity: frame_identity.clone(),
+                frame_identity: resolved.frame_identity.clone(),
                 source_hash: asset.content_hash.clone(),
-                artifact_hint: Some(GeneratedArtifact {
-                    artifact_kind: "video_frame".to_owned(),
-                    storage_name: format!("cache/video_frames/{storage_name}"),
-                    cache_key: hash_payload(&["video-frame", &asset.content_hash, &frame_identity]),
-                    frame_identity: Some(frame_identity),
-                }),
+                artifact_hint: None,
+                decode_ms: Some(resolved.decode_ms),
+                frame_cache_hit_rate: Some(resolved.cache_hit_rate),
+                frame_cache_hit: Some(resolved.cache_hit),
             })
         }
         _ => Ok(ResolvedAssetFrame {
@@ -397,6 +469,9 @@ fn resolve_render_asset(
             frame_identity: "still:0".to_owned(),
             source_hash: asset.content_hash.clone(),
             artifact_hint: None,
+            decode_ms: None,
+            frame_cache_hit_rate: None,
+            frame_cache_hit: None,
         }),
     }
 }
@@ -408,12 +483,18 @@ fn finalize_target(
     source_hash: Option<String>,
     frame_identity: Option<String>,
     preview_source: Option<String>,
+    decode_ms: Option<f32>,
+    frame_cache_hit_rate: Option<f32>,
+    frame_cache_hit: Option<bool>,
 ) -> Result<(RgbaImage, RenderDiagnostics, Option<GeneratedArtifact>)> {
     let mut diagnostics = RenderDiagnostics {
         backend_name: "cpu-runtime".to_owned(),
         interaction_mode: request.time.interaction_mode,
         frame_identity: frame_identity.clone(),
         preview_source,
+        decode_ms,
+        frame_cache_hit_rate,
+        frame_cache_hit,
         ..RenderDiagnostics::default()
     };
 
@@ -708,17 +789,17 @@ fn resolve_sampled_depth_artifact(
             .join("ascii-project-test-v2")
             .join("frames")
     });
-    let ExtractedFrame { path, .. } = extract_video_frame_cached(
+    let resolved = resolve_video_frame_cached(
         asset.path_for_interaction(request.time.interaction_mode),
+        asset.preview_source_label(request.time.interaction_mode),
         &asset.content_hash,
         sample_frame_index as f32 / fps,
         asset.metadata.frame_rate,
-        &cache_root.join("video_frames"),
+        asset.metadata.width.zip(asset.metadata.height),
+        &cache_root,
     )?;
-    let image = image::open(&path)
-        .with_context(|| format!("failed to open sampled frame {}", path.display()))?;
     let normalized = normalize_output_size(
-        image,
+        DynamicImage::ImageRgba8(resolved.image),
         current_output_width(request),
         current_output_height(request),
     );
@@ -751,6 +832,22 @@ fn blend_depth_artifacts(
         height: left.height.min(right.height),
         values,
     }
+}
+
+fn primary_temporal_asset<'a>(request: &'a RenderRequest) -> Option<&'a crate::RenderAsset> {
+    let referenced_asset_ids = request
+        .composition
+        .graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.params {
+            NodeParams::AssetInput(params) => params.asset_id.as_deref(),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    request.assets.iter().find(|asset| {
+        referenced_asset_ids.contains(asset.asset_id.as_str()) && asset.kind == AssetKind::Video
+    })
 }
 
 fn current_output_width(request: &RenderRequest) -> u32 {

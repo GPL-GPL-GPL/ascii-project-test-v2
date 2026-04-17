@@ -1,6 +1,11 @@
 /target
+/target-*
 /vendor
+/models
+**/__pycache__/
 /.tmp-runtime
+/.venv-body
+/.venv-model
 /.idea
 /.vscode
 *.db

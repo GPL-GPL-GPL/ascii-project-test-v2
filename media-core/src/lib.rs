@@ -5,11 +5,14 @@ use image::GenericImageView;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, OnceLock},
+    time::Instant,
 };
 use thiserror::Error;
 use tracing::{info, warn};
@@ -80,6 +83,82 @@ pub struct WaveformSummary {
     pub duration_seconds: f32,
     pub sample_rate_hz: u32,
     pub buckets: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedVideoFrame {
+    pub frame_identity: String,
+    pub image: image::RgbaImage,
+    pub cache_hit: bool,
+    pub decode_ms: f32,
+    pub cache_hit_rate: f32,
+    pub storage_relative: String,
+}
+
+#[derive(Debug, Default)]
+struct VideoFrameCache {
+    entries: HashMap<String, image::RgbaImage>,
+    order: VecDeque<String>,
+    hits: u64,
+    misses: u64,
+    capacity: usize,
+}
+
+const VIDEO_FRAME_CACHE_CAPACITY: usize = 64;
+const VIDEO_PREFETCH_BEFORE: u64 = 3;
+const VIDEO_PREFETCH_AFTER: u64 = 12;
+const VIDEO_PREFETCH_MEMORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+const VIDEO_PREFETCH_MIN_FRAMES: usize = 2;
+
+impl VideoFrameCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    fn insert(&mut self, key: String, image: image::RgbaImage) {
+        if self.entries.contains_key(&key) {
+            self.touch(&key);
+            self.entries.insert(key, image);
+            return;
+        }
+        self.entries.insert(key.clone(), image);
+        self.order.push_back(key);
+        while self.order.len() > self.capacity.max(1) {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<image::RgbaImage> {
+        let image = self.entries.get(key).cloned()?;
+        self.touch(key);
+        Some(image)
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(position) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.to_owned());
+    }
+
+    fn hit_rate(&self) -> f32 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            1.0
+        } else {
+            self.hits as f32 / total as f32
+        }
+    }
+}
+
+fn global_video_frame_cache() -> &'static Mutex<VideoFrameCache> {
+    static CACHE: OnceLock<Mutex<VideoFrameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VideoFrameCache::new(VIDEO_FRAME_CACHE_CAPACITY)))
 }
 
 pub fn prepare_import_plan(source: &Path) -> Result<AssetImportPlan> {
@@ -252,6 +331,135 @@ pub fn extract_video_frame_cached(
     Ok(ExtractedFrame {
         frame_identity,
         path: output,
+    })
+}
+
+pub fn resolve_video_frame_cached(
+    source: &Path,
+    cache_namespace: &str,
+    content_hash: &str,
+    time_seconds: f32,
+    fps_hint: Option<f32>,
+    dimensions: Option<(u32, u32)>,
+    cache_dir: &Path,
+) -> Result<DecodedVideoFrame> {
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create {}", cache_dir.display()))?;
+    let frame_index = frame_index_at_time(time_seconds, fps_hint);
+    let frame_identity = format!("frame:{frame_index}");
+    let namespace_hash = blake3::hash(format!("{cache_namespace}|{}", source.display()).as_bytes())
+        .to_hex()
+        .to_string();
+    let relative_dir = PathBuf::from("cache")
+        .join("video_frames")
+        .join(&namespace_hash);
+    let cache_key = format!("{namespace_hash}:{content_hash}:{frame_index}");
+    let storage_relative = relative_dir
+        .join(format!("{content_hash}_{frame_index:08}.rgba"))
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let decode_started = Instant::now();
+    let mut cache = global_video_frame_cache()
+        .lock()
+        .map_err(|_| anyhow!("video frame cache lock poisoned"))?;
+    if let Some(image) = cache.get(&cache_key) {
+        cache.hits += 1;
+        return Ok(DecodedVideoFrame {
+            frame_identity,
+            image,
+            cache_hit: true,
+            decode_ms: decode_started.elapsed().as_secs_f32() * 1000.0,
+            cache_hit_rate: cache.hit_rate(),
+            storage_relative: storage_relative.clone(),
+        });
+    }
+
+    cache.misses += 1;
+    drop(cache);
+
+    if let Some((width, height)) = dimensions.filter(|(width, height)| *width > 0 && *height > 0) {
+        decode_video_frame_batch_to_memory(
+            source,
+            &namespace_hash,
+            content_hash,
+            frame_index,
+            fps_hint.unwrap_or(30.0).max(1.0),
+            width,
+            height,
+        )
+        .or_else(|memory_error| {
+            warn!(
+                "raw in-memory video decode failed for {}: {memory_error:#}; falling back to disk batch extraction",
+                source.display()
+            );
+            let disk_dir = cache_dir.join("video_frames").join(&namespace_hash);
+            fs::create_dir_all(&disk_dir)
+                .with_context(|| format!("failed to create {}", disk_dir.display()))?;
+            extract_video_frame_batch_to_disk(
+                source,
+                content_hash,
+                frame_index,
+                fps_hint.unwrap_or(30.0).max(1.0),
+                &disk_dir,
+            )?;
+            let image = image::open(disk_dir.join(format!("{content_hash}_{frame_index:08}.png")))
+                .with_context(|| {
+                    format!(
+                        "failed to open decoded fallback frame {}",
+                        disk_dir.join(format!("{content_hash}_{frame_index:08}.png")).display()
+                    )
+                })?
+                .to_rgba8();
+            let mut cache = global_video_frame_cache()
+                .lock()
+                .map_err(|_| anyhow!("video frame cache lock poisoned"))?;
+            cache.insert(cache_key.clone(), image);
+            prime_memory_cache_from_disk(&mut cache, &disk_dir, content_hash, frame_index)?;
+            Ok::<(), anyhow::Error>(())
+        })?;
+    } else {
+        let disk_dir = cache_dir.join("video_frames").join(&namespace_hash);
+        fs::create_dir_all(&disk_dir)
+            .with_context(|| format!("failed to create {}", disk_dir.display()))?;
+        extract_video_frame_batch_to_disk(
+            source,
+            content_hash,
+            frame_index,
+            fps_hint.unwrap_or(30.0).max(1.0),
+            &disk_dir,
+        )?;
+        let image = image::open(disk_dir.join(format!("{content_hash}_{frame_index:08}.png")))
+            .with_context(|| {
+                format!(
+                    "failed to open decoded fallback frame {}",
+                    disk_dir
+                        .join(format!("{content_hash}_{frame_index:08}.png"))
+                        .display()
+                )
+            })?
+            .to_rgba8();
+        let mut cache = global_video_frame_cache()
+            .lock()
+            .map_err(|_| anyhow!("video frame cache lock poisoned"))?;
+        cache.insert(cache_key.clone(), image);
+        prime_memory_cache_from_disk(&mut cache, &disk_dir, content_hash, frame_index)?;
+    }
+
+    let mut cache = global_video_frame_cache()
+        .lock()
+        .map_err(|_| anyhow!("video frame cache lock poisoned"))?;
+    let image = cache
+        .get(&cache_key)
+        .ok_or_else(|| anyhow!("decoded frame {frame_index} was not inserted into memory cache"))?;
+
+    Ok(DecodedVideoFrame {
+        frame_identity,
+        image,
+        cache_hit: false,
+        decode_ms: decode_started.elapsed().as_secs_f32() * 1000.0,
+        cache_hit_rate: cache.hit_rate(),
+        storage_relative,
     })
 }
 
@@ -570,6 +778,193 @@ fn generate_video_thumbnail(source: &Path, destination: &Path) -> Result<()> {
             "ffmpeg is unavailable for video thumbnail generation: {error}"
         )),
     }
+}
+
+fn extract_video_frame_batch_to_disk(
+    source: &Path,
+    content_hash: &str,
+    frame_index: u64,
+    fps: f32,
+    cache_dir: &Path,
+) -> Result<()> {
+    let start_frame = frame_index.saturating_sub(VIDEO_PREFETCH_BEFORE);
+    let frame_count = (VIDEO_PREFETCH_BEFORE + VIDEO_PREFETCH_AFTER + 1) as usize;
+    let batch_dir = cache_dir.join(format!("batch_{start_frame:08}"));
+    if batch_dir.exists() {
+        let _ = fs::remove_dir_all(&batch_dir);
+    }
+    fs::create_dir_all(&batch_dir)
+        .with_context(|| format!("failed to create {}", batch_dir.display()))?;
+    let pattern = batch_dir.join("frame_%04d.png");
+    let start_seconds = start_frame as f32 / fps.max(1.0);
+    let output = Command::new("ffmpeg")
+        .args(["-y", "-ss", &format!("{start_seconds:.3}"), "-i"])
+        .arg(source)
+        .args(["-frames:v", &frame_count.to_string(), "-vsync", "0"])
+        .arg(&pattern)
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let _ = fs::remove_dir_all(&batch_dir);
+            bail!(
+                "ffmpeg batched frame extraction failed for {}: {}",
+                source.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&batch_dir);
+            return Err(anyhow!(
+                "ffmpeg is unavailable for batched frame extraction: {error}"
+            ));
+        }
+    }
+
+    let mut generated = fs::read_dir(&batch_dir)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .collect::<Vec<_>>();
+    generated.sort();
+
+    for (offset, path) in generated.iter().enumerate() {
+        let target_frame = start_frame + offset as u64;
+        let destination = cache_dir.join(format!("{content_hash}_{target_frame:08}.png"));
+        if !destination.exists() {
+            fs::copy(path, &destination).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&batch_dir);
+    Ok(())
+}
+
+fn decode_video_frame_batch_to_memory(
+    source: &Path,
+    namespace_hash: &str,
+    content_hash: &str,
+    frame_index: u64,
+    fps: f32,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let frame_bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if frame_bytes == 0 {
+        bail!(
+            "video frame dimensions are invalid for {}",
+            source.display()
+        );
+    }
+
+    let preferred_frames = (VIDEO_PREFETCH_BEFORE + VIDEO_PREFETCH_AFTER + 1) as usize;
+    let budget_frames = (VIDEO_PREFETCH_MEMORY_BUDGET_BYTES / frame_bytes)
+        .max(VIDEO_PREFETCH_MIN_FRAMES)
+        .max(1);
+    let frame_count = preferred_frames.min(budget_frames).max(1);
+    let before_count = VIDEO_PREFETCH_BEFORE.min(frame_index) as usize;
+    let before_count = before_count.min(frame_count.saturating_sub(1));
+    let start_frame = frame_index.saturating_sub(before_count as u64);
+    let start_seconds = start_frame as f32 / fps.max(1.0);
+
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &format!("{start_seconds:.3}"), "-i"])
+        .arg(source)
+        .args([
+            "-frames:v",
+            &frame_count.to_string(),
+            "-vsync",
+            "0",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .output();
+
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            bail!(
+                "ffmpeg raw batch decode failed for {}: {}",
+                source.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Err(error) => {
+            return Err(anyhow!(
+                "ffmpeg is unavailable for raw batch decode: {error}"
+            ));
+        }
+    };
+
+    let decoded_frames = output.stdout.len() / frame_bytes;
+    if decoded_frames == 0 {
+        bail!("ffmpeg returned no raw frames for {}", source.display());
+    }
+
+    let mut cache = global_video_frame_cache()
+        .lock()
+        .map_err(|_| anyhow!("video frame cache lock poisoned"))?;
+    for offset in 0..decoded_frames {
+        let byte_start = offset * frame_bytes;
+        let byte_end = byte_start + frame_bytes;
+        let bytes = output.stdout[byte_start..byte_end].to_vec();
+        let image = image::RgbaImage::from_raw(width, height, bytes).ok_or_else(|| {
+            anyhow!(
+                "failed to reconstruct raw RGBA frame {} for {}",
+                start_frame + offset as u64,
+                source.display()
+            )
+        })?;
+        cache.insert(
+            format!(
+                "{namespace_hash}:{content_hash}:{}",
+                start_frame + offset as u64
+            ),
+            image,
+        );
+    }
+    Ok(())
+}
+
+fn prime_memory_cache_from_disk(
+    cache: &mut VideoFrameCache,
+    cache_dir: &Path,
+    content_hash: &str,
+    frame_index: u64,
+) -> Result<()> {
+    let start = frame_index.saturating_sub(VIDEO_PREFETCH_BEFORE);
+    let end = frame_index.saturating_add(VIDEO_PREFETCH_AFTER);
+    for candidate in start..=end {
+        let path = cache_dir.join(format!("{content_hash}_{candidate:08}.png"));
+        if !path.exists() {
+            continue;
+        }
+        let image = image::open(&path)
+            .with_context(|| format!("failed to open prefetched frame {}", path.display()))?
+            .to_rgba8();
+        let key_prefix = cache_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("video");
+        cache.insert(format!("{key_prefix}:{content_hash}:{candidate}"), image);
+    }
+    Ok(())
 }
 
 fn parse_frame_rate(raw: &str) -> Option<f32> {

@@ -12,6 +12,7 @@ use project_core::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    time::Instant,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -115,22 +116,18 @@ pub struct RenderAsset {
 
 impl RenderAsset {
     pub fn path_for_interaction(&self, interaction_mode: RenderInteractionMode) -> &Path {
-        if matches!(interaction_mode, RenderInteractionMode::Export) {
-            &self.source_path
-        } else {
-            self.preview_path
-                .as_deref()
-                .unwrap_or(self.source_path.as_path())
+        match interaction_mode {
+            RenderInteractionMode::Interactive
+            | RenderInteractionMode::Settled
+            | RenderInteractionMode::Export => self.source_path.as_path(),
         }
     }
 
     pub fn preview_source_label(&self, interaction_mode: RenderInteractionMode) -> &'static str {
-        if matches!(interaction_mode, RenderInteractionMode::Export) {
-            "source"
-        } else if self.preview_path.is_some() {
-            "proxy"
-        } else {
-            "source"
+        match interaction_mode {
+            RenderInteractionMode::Interactive
+            | RenderInteractionMode::Settled
+            | RenderInteractionMode::Export => "source",
         }
     }
 }
@@ -192,6 +189,14 @@ pub struct RenderDiagnostics {
     pub depth_cache_hit: bool,
     pub frame_identity: Option<String>,
     pub depth_frame_identity: Option<String>,
+    pub decode_ms: Option<f32>,
+    pub render_ms: Option<f32>,
+    pub present_ms: Option<f32>,
+    pub depth_prep_frame_ms: Option<f32>,
+    pub depth_prep_total_ms: Option<f32>,
+    pub frame_cache_hit_rate: Option<f32>,
+    pub frame_cache_hit: Option<bool>,
+    pub cpu_diagnostic_mode: bool,
 }
 
 impl Default for RenderDiagnostics {
@@ -207,6 +212,14 @@ impl Default for RenderDiagnostics {
             depth_cache_hit: false,
             frame_identity: None,
             depth_frame_identity: None,
+            decode_ms: None,
+            render_ms: None,
+            present_ms: None,
+            depth_prep_frame_ms: None,
+            depth_prep_total_ms: None,
+            frame_cache_hit_rate: None,
+            frame_cache_hit: None,
+            cpu_diagnostic_mode: false,
         }
     }
 }
@@ -217,6 +230,15 @@ pub struct GeneratedArtifact {
     pub storage_name: String,
     pub cache_key: String,
     pub frame_identity: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DepthPrepResult {
+    pub frame_index: u64,
+    pub frame_identity: Option<String>,
+    pub cache_hit: bool,
+    pub depth_backend: Option<DepthBackendKind>,
+    pub frame_ms: f32,
 }
 
 #[derive(Debug, Error)]
@@ -241,10 +263,21 @@ pub trait RendererBackend {
     fn render(&mut self, request: &RenderRequest) -> Result<RenderResult>;
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RenderEngine {
     cpu: CpuRenderer,
     gpu: Option<GpuRenderer>,
+    allow_cpu_fallback: bool,
+}
+
+impl Default for RenderEngine {
+    fn default() -> Self {
+        Self {
+            cpu: CpuRenderer::default(),
+            gpu: None,
+            allow_cpu_fallback: cfg!(debug_assertions),
+        }
+    }
 }
 
 impl RenderEngine {
@@ -269,11 +302,49 @@ impl RenderEngine {
         self.gpu.is_some()
     }
 
-    pub fn render(&mut self, request: &RenderRequest) -> Result<RenderResult> {
+    pub fn set_allow_cpu_fallback(&mut self, allow_cpu_fallback: bool) {
+        self.allow_cpu_fallback = allow_cpu_fallback;
+    }
+
+    pub fn prepare_depth_frame(
+        &mut self,
+        request: &RenderRequest,
+        frame_index: u64,
+    ) -> Result<DepthPrepResult> {
         if let Some(gpu) = self.gpu.as_mut() {
-            match gpu.render(request) {
+            match gpu.prepare_depth_frame(request, frame_index) {
                 Ok(result) => return Ok(result),
                 Err(error) => {
+                    if !self.allow_cpu_fallback {
+                        return Err(error);
+                    }
+                    warn!(
+                        "GPU depth prep failed for frame {}, falling back to CPU: {error:#}",
+                        frame_index
+                    );
+                }
+            }
+        }
+        if !self.allow_cpu_fallback {
+            return Err(RenderError::GpuBackendUnavailable.into());
+        }
+        self.cpu.prepare_depth_frame(request, frame_index)
+    }
+
+    pub fn render(&mut self, request: &RenderRequest) -> Result<RenderResult> {
+        let render_started = Instant::now();
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.render(request) {
+                Ok(mut result) => {
+                    result.diagnostics.render_ms =
+                        Some(render_started.elapsed().as_secs_f32() * 1000.0);
+                    result.diagnostics.cpu_diagnostic_mode = false;
+                    return Ok(result);
+                }
+                Err(error) => {
+                    if !self.allow_cpu_fallback {
+                        return Err(error);
+                    }
                     warn!(
                         "GPU renderer failed for {:?}, falling back to CPU: {error:#}",
                         request.target
@@ -281,7 +352,14 @@ impl RenderEngine {
                 }
             }
         }
-        self.cpu.render(request)
+        if !self.allow_cpu_fallback {
+            return Err(RenderError::GpuBackendUnavailable.into());
+        }
+
+        let mut result = self.cpu.render(request)?;
+        result.diagnostics.render_ms = Some(render_started.elapsed().as_secs_f32() * 1000.0);
+        result.diagnostics.cpu_diagnostic_mode = true;
+        Ok(result)
     }
 }
 
