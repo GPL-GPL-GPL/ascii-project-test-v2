@@ -129,7 +129,6 @@ dependencies = [
  "egui-winit",
  "image",
  "media-core",
- "model-core",
  "platform-win",
  "pollster",
  "project-core",
@@ -2175,18 +2174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "model-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "time",
- "tracing",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2982,8 +2969,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rfd",
- "serde",
- "serde_json",
  "tempfile",
 ]
 

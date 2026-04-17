@@ -2,22 +2,10 @@
 
 use anyhow::Result;
 use rfd::FileDialog;
-use serde::Deserialize;
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct BodyModelInstallStatus {
-    pub python_path: Option<PathBuf>,
-    pub backend_root: Option<PathBuf>,
-    pub smpl_model_path: Option<PathBuf>,
-    pub runtime_ready: bool,
-    pub smpl_ready: bool,
-    pub overall_ready: bool,
-    pub install_error: Option<String>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DevRuntimeStatus {
@@ -27,11 +15,6 @@ pub struct DevRuntimeStatus {
     pub onnxruntime_path: Option<PathBuf>,
     pub onnxruntime_shared_path: Option<PathBuf>,
     pub depth_model_path: Option<PathBuf>,
-    pub body_python_path: Option<PathBuf>,
-    pub four_d_humans_root: Option<PathBuf>,
-    pub phalp_root: Option<PathBuf>,
-    pub smpl_model_path: Option<PathBuf>,
-    pub body_model_install_status: Option<BodyModelInstallStatus>,
 }
 
 impl DevRuntimeStatus {
@@ -71,69 +54,6 @@ impl DevRuntimeStatus {
         }
     }
 
-    pub fn missing_body_model_items(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if self.body_python_path.is_none() {
-            missing.push(".venv-body/Scripts/python.exe");
-        }
-        if self.four_d_humans_root.is_none() {
-            missing.push("vendor/4D-Humans");
-        }
-        if self.smpl_model_path.is_none() {
-            missing.push("SMPL neutral model");
-        }
-        missing
-    }
-
-    pub fn body_model_is_ready(&self) -> bool {
-        if let Some(status) = &self.body_model_install_status {
-            status.runtime_ready && status.smpl_ready
-        } else {
-            self.missing_body_model_items().is_empty()
-        }
-    }
-
-    pub fn body_model_summary(&self) -> String {
-        if let Some(status) = &self.body_model_install_status {
-            if status.runtime_ready && status.smpl_ready {
-                if self.four_d_humans_root.is_some() {
-                    return "Body model runtime ready (HMR2 Windows)".to_owned();
-                }
-                if self.phalp_root.is_some() {
-                    return "Body model runtime ready (PHALP)".to_owned();
-                }
-                return "Body model runtime ready".to_owned();
-            }
-            if status.runtime_ready && !status.smpl_ready {
-                return "Body model Python runtime is installed, but the SMPL neutral model is missing. Place it under models/ and rerun the app.".to_owned();
-            }
-            if let Some(error) = &status.install_error {
-                return format!(
-                    "Body model install incomplete: {}. Rerun scripts/setup-body-model-runtime.ps1",
-                    error
-                );
-            }
-        }
-
-        let missing = self.missing_body_model_items();
-        if missing.is_empty() {
-            if self.four_d_humans_root.is_some() {
-                "Body model runtime ready (HMR2 Windows)".to_owned()
-            } else {
-                "Body model runtime ready (PHALP)".to_owned()
-            }
-        } else if self.body_python_path.is_some()
-            && (self.four_d_humans_root.is_some() || self.phalp_root.is_some())
-            && self.smpl_model_path.is_none()
-        {
-            "Body model Python runtime is installed, but the SMPL neutral model is missing. Place it under models/ and rerun the app.".to_owned()
-        } else {
-            format!(
-                "Missing body-model runtime: {}. Run scripts/setup-body-model-runtime.ps1",
-                missing.join(", ")
-            )
-        }
-    }
 }
 
 pub fn ensure_windows_runtime() -> Result<DevRuntimeStatus> {
@@ -158,11 +78,6 @@ pub fn discover_dev_runtime() -> DevRuntimeStatus {
         onnxruntime_path: discover_onnxruntime_dll(&workspace_root),
         onnxruntime_shared_path: discover_onnxruntime_shared_dll(&workspace_root),
         depth_model_path: discover_default_depth_model(&workspace_root),
-        body_python_path: discover_body_python(&workspace_root),
-        four_d_humans_root: discover_four_d_humans_root(&workspace_root),
-        phalp_root: discover_phalp_root(&workspace_root),
-        smpl_model_path: discover_smpl_model(&workspace_root),
-        body_model_install_status: discover_body_model_install_status(&workspace_root),
         workspace_root,
     }
 }
@@ -224,71 +139,6 @@ pub fn discover_default_depth_model(workspace_root: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
-pub fn discover_body_python(workspace_root: &Path) -> Option<PathBuf> {
-    env::var_os("ASCII_V2_BODY_PYTHON")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            [
-                workspace_root
-                    .join(".venv-body")
-                    .join("Scripts")
-                    .join("python.exe"),
-                workspace_root
-                    .join(".venv-model")
-                    .join("Scripts")
-                    .join("python.exe"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
-        })
-}
-
-pub fn discover_four_d_humans_root(workspace_root: &Path) -> Option<PathBuf> {
-    [
-        workspace_root.join("vendor").join("4D-Humans"),
-        workspace_root.join("vendor").join("4d-humans"),
-    ]
-    .into_iter()
-    .find(|path| path.join("track.py").is_file())
-}
-
-pub fn discover_phalp_root(workspace_root: &Path) -> Option<PathBuf> {
-    [
-        workspace_root.join("vendor").join("PHALP"),
-        workspace_root.join("vendor").join("phalp"),
-    ]
-    .into_iter()
-    .find(|path| path.join("scripts").join("demo.py").is_file())
-}
-
-pub fn discover_smpl_model(workspace_root: &Path) -> Option<PathBuf> {
-    env::var_os("ASCII_V2_SMPL_MODEL_PATH")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            [
-                workspace_root
-                    .join("models")
-                    .join("basicModel_neutral_lbs_10_207_0_v1.0.0.pkl"),
-                workspace_root
-                    .join("vendor")
-                    .join("smpl")
-                    .join("basicModel_neutral_lbs_10_207_0_v1.0.0.pkl"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
-        })
-}
-
-pub fn discover_body_model_install_status(workspace_root: &Path) -> Option<BodyModelInstallStatus> {
-    let status_path = workspace_root
-        .join(".tmp-runtime")
-        .join("body-model-runtime-status.json");
-    let bytes = fs::read(status_path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 pub fn configure_process_runtime(status: &DevRuntimeStatus) {
     if let Some(ffmpeg_dir) = status
         .ffmpeg_path
@@ -313,18 +163,6 @@ pub fn configure_process_runtime(status: &DevRuntimeStatus) {
     }
     if let Some(model) = &status.depth_model_path {
         set_env_var("ASCII_DEPTH_MODEL_PATH", model);
-    }
-    if let Some(body_python) = &status.body_python_path {
-        set_env_var("ASCII_V2_BODY_PYTHON", body_python);
-    }
-    if let Some(four_d_humans_root) = &status.four_d_humans_root {
-        set_env_var("ASCII_V2_4DHUMANS_ROOT", four_d_humans_root);
-    }
-    if let Some(phalp_root) = &status.phalp_root {
-        set_env_var("ASCII_V2_PHALP_ROOT", phalp_root);
-    }
-    if let Some(smpl_model) = &status.smpl_model_path {
-        set_env_var("ASCII_V2_SMPL_MODEL_PATH", smpl_model);
     }
 }
 
@@ -459,20 +297,6 @@ mod tests {
         assert!(discover_onnxruntime_dll(workspace).is_some());
         assert!(discover_onnxruntime_shared_dll(workspace).is_some());
         assert!(discover_default_depth_model(workspace).is_some());
-    }
-
-    #[test]
-    fn body_python_discovery_prefers_repo_local_venv_only() {
-        let temp = tempdir().unwrap();
-        let workspace = temp.path();
-        let python_path = workspace
-            .join(".venv-body")
-            .join("Scripts")
-            .join("python.exe");
-        fs::create_dir_all(python_path.parent().unwrap()).unwrap();
-        fs::write(&python_path, b"python").unwrap();
-
-        assert_eq!(discover_body_python(workspace), Some(python_path));
     }
 
     #[test]

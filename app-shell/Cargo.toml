@@ -19,7 +19,6 @@ uuid.workspace = true
 winit.workspace = true
 
 media-core = { path = "../media-core" }
-model-core = { path = "../model-core" }
 platform-win = { path = "../platform-win" }
 project-core = { path = "../project-core" }
 render-core = { path = "../render-core" }

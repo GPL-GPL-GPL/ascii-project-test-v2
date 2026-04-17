@@ -8,17 +8,13 @@ use media_core::{
     AssetKind, WaveformSummary, encode_png_sequence_to_mp4, frame_index_at_time,
     load_waveform_summary,
 };
-use model_core::{
-    BodyModelManifest, BodyModelRuntime, BodyModelWorkerStatus, read_manifest, read_worker_status,
-    relative_to, spawn_body_model_worker,
-};
 use platform_win::{
     DevRuntimeStatus, pick_export_destination, pick_import_media, pick_open_file,
     pick_project_root, pick_save_project_root,
 };
 use project_core::{
     AsciiBackgroundMode, AsciiCharset, AsciiColorMode, AsciiPaletteMode, AssetRecord,
-    BodyModelJobRecord, BodyModelJobStatus, Camera3DState, CompositionRecord,
+    Camera3DState, CompositionRecord,
     DerivedArtifactRecord, EdgeSpec, ExportJobRecord, ExportStatus, ExportTarget, GraphDocument,
     NodeKind, NodeParams, NodeSpec, PixelSortGateMetric, PixelSortSegmentation,
     PixelSortSortMetric, ProjectHandle, RenderTarget, SequenceRecord, ThreeDPreviewMode,
@@ -32,8 +28,6 @@ use render_core::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    path::Path,
-    process::Child,
     time::{Duration, Instant},
 };
 
@@ -42,7 +36,6 @@ pub enum CenterTab {
     Viewport,
     Graph,
     ThreeD,
-    Model,
 }
 
 enum PreviewSurface {
@@ -143,16 +136,6 @@ impl DepthPrepJob {
     }
 }
 
-struct BodyModelTask {
-    job_id: String,
-    source_asset_id: String,
-    output_dir: std::path::PathBuf,
-    status_path: std::path::PathBuf,
-    manifest_path: std::path::PathBuf,
-    _log_path: std::path::PathBuf,
-    child: Child,
-}
-
 pub struct StudioState {
     renderer: RenderEngine,
     runtime_status: DevRuntimeStatus,
@@ -162,7 +145,6 @@ pub struct StudioState {
     compositions: Vec<CompositionRecord>,
     sequences: Vec<SequenceRecord>,
     export_jobs: Vec<ExportJobRecord>,
-    body_model_jobs: Vec<BodyModelJobRecord>,
     derived_artifacts: Vec<DerivedArtifactRecord>,
     waveforms: HashMap<String, WaveformSummary>,
     preview_surface: Option<PreviewSurface>,
@@ -181,12 +163,6 @@ pub struct StudioState {
     last_preview_edit: Option<Instant>,
     latest_diagnostics: Option<RenderDiagnostics>,
     depth_prep: Option<DepthPrepJob>,
-    body_model_runtime: BodyModelRuntime,
-    body_model_task: Option<BodyModelTask>,
-    latest_body_status: Option<BodyModelWorkerStatus>,
-    selected_body_job_id: Option<String>,
-    selected_body_track_id: Option<i64>,
-    loaded_body_manifest: Option<BodyModelManifest>,
     status: String,
 }
 
@@ -207,7 +183,6 @@ impl StudioState {
             compositions: Vec::new(),
             sequences: Vec::new(),
             export_jobs: Vec::new(),
-            body_model_jobs: Vec::new(),
             derived_artifacts: Vec::new(),
             waveforms: HashMap::new(),
             preview_surface: None,
@@ -226,12 +201,6 @@ impl StudioState {
             last_preview_edit: None,
             latest_diagnostics: None,
             depth_prep: None,
-            body_model_runtime: BodyModelRuntime::discover(runtime_status.workspace_root.clone()),
-            body_model_task: None,
-            latest_body_status: None,
-            selected_body_job_id: None,
-            selected_body_track_id: None,
-            loaded_body_manifest: None,
             status: if runtime_status.is_complete() {
                 "Open a file to start a temp session, or open an existing project.".to_owned()
             } else {
@@ -257,7 +226,6 @@ impl StudioState {
         self.ensure_gpu_bridge(render_state);
         self.ensure_depth_prep();
         self.process_depth_prep();
-        self.poll_body_model_task();
         if self.preview_dirty {
             let _ = self.refresh_preview(&ctx, render_state).map_err(|error| {
                 self.status = format!("Preview error: {error:#}");
@@ -361,9 +329,6 @@ impl StudioState {
     pub fn next_redraw_deadline(&self) -> Option<Instant> {
         if self.is_playing || self.preview_dirty || self.depth_prep_needs_immediate_tick() {
             return Some(Instant::now());
-        }
-        if self.body_model_task.is_some() {
-            return Some(Instant::now() + Duration::from_millis(120));
         }
         if self
             .depth_prep
@@ -552,196 +517,6 @@ impl StudioState {
         }
     }
 
-    fn poll_body_model_task(&mut self) {
-        let Some(mut task) = self.body_model_task.take() else {
-            return;
-        };
-
-        if let Ok(Some(status)) = read_worker_status(&task.status_path) {
-            self.latest_body_status = Some(status.clone());
-            if let Some(project) = self.project.as_ref() {
-                if let Some(mut job) = self
-                    .body_model_jobs
-                    .iter()
-                    .find(|job| job.id == task.job_id)
-                    .cloned()
-                {
-                    job.backend_name = status.backend.clone();
-                    job.progress = status.progress;
-                    job.status = if status.error.is_some() {
-                        BodyModelJobStatus::Failed
-                    } else if status.progress >= 1.0 && status.manifest_path.is_some() {
-                        BodyModelJobStatus::Complete
-                    } else {
-                        BodyModelJobStatus::Running
-                    };
-                    job.failure_detail = status.error.clone();
-                    job.updated_at = timestamp_now().unwrap_or_else(|_| job.updated_at.clone());
-                    let _ = project.update_body_model_job(&job);
-                }
-            }
-        }
-
-        match task.child.try_wait() {
-            Ok(Some(exit_status)) => {
-                if exit_status.success() {
-                    if let Err(error) = self.finalize_body_model_success(&task) {
-                        let _ = self.finalize_body_model_failure(
-                            &task.job_id,
-                            format!("Body model finalize failed: {error:#}"),
-                        );
-                    }
-                } else {
-                    let detail = self
-                        .latest_body_status
-                        .as_ref()
-                        .and_then(|status| status.error.clone())
-                        .unwrap_or_else(|| format!("Worker exited with {exit_status}"));
-                    let _ = self.finalize_body_model_failure(&task.job_id, detail);
-                }
-            }
-            Ok(None) => {
-                self.body_model_task = Some(task);
-            }
-            Err(error) => {
-                let _ = self.finalize_body_model_failure(
-                    &task.job_id,
-                    format!("Failed to poll body model worker: {error:#}"),
-                );
-            }
-        }
-    }
-
-    fn finalize_body_model_success(&mut self, task: &BodyModelTask) -> Result<()> {
-        let manifest = read_manifest(&task.manifest_path)?;
-        let now = timestamp_now()?;
-        if let Some(project) = self.project.as_ref() {
-            if let Some(mut job) = self
-                .body_model_jobs
-                .iter()
-                .find(|job| job.id == task.job_id)
-                .cloned()
-            {
-                job.backend_name = Some(manifest.backend.clone());
-                job.status = BodyModelJobStatus::Complete;
-                job.output_dir = Some(relative_to(&project.root_dir, &task.output_dir));
-                job.manifest_path = Some(relative_to(&project.root_dir, &task.manifest_path));
-                job.progress = 1.0;
-                job.failure_detail = None;
-                job.updated_at = now;
-                project.update_body_model_job(&job)?;
-            }
-            self.persist_body_model_artifacts(
-                &task.source_asset_id,
-                &task.output_dir,
-                &task.manifest_path,
-                &manifest,
-            )?;
-        }
-        self.loaded_body_manifest = Some(manifest.clone());
-        self.selected_body_job_id = Some(task.job_id.clone());
-        self.selected_body_track_id = manifest.selected_track_id;
-        self.selected_tab = CenterTab::Model;
-        self.sync_from_project()?;
-        self.status = format!(
-            "Generated body model data for {} track(s)",
-            manifest.tracks.len()
-        );
-        Ok(())
-    }
-
-    fn finalize_body_model_failure(&mut self, job_id: &str, detail: String) -> Result<()> {
-        if let Some(project) = self.project.as_ref() {
-            if let Some(mut job) = self
-                .body_model_jobs
-                .iter()
-                .find(|job| job.id == job_id)
-                .cloned()
-            {
-                job.status = BodyModelJobStatus::Failed;
-                job.failure_detail = Some(detail.clone());
-                job.updated_at = timestamp_now()?;
-                project.update_body_model_job(&job)?;
-            }
-        }
-        self.sync_from_project()?;
-        self.status = detail;
-        Ok(())
-    }
-
-    fn persist_body_model_artifacts(
-        &self,
-        source_asset_id: &str,
-        output_dir: &Path,
-        manifest_path: &Path,
-        manifest: &BodyModelManifest,
-    ) -> Result<()> {
-        let Some(project) = self.project.as_ref() else {
-            return Ok(());
-        };
-        let base_records = [
-            (
-                "body_model_manifest",
-                relative_to(&project.root_dir, manifest_path),
-                format!("manifest:{}", source_asset_id),
-            ),
-            (
-                "body_model_render_video",
-                manifest
-                    .render_video
-                    .clone()
-                    .map(|path| relative_to(&project.root_dir, &output_dir.join(path)))
-                    .unwrap_or_default(),
-                format!("render:{}", source_asset_id),
-            ),
-            (
-                "body_model_tracklet",
-                manifest
-                    .raw_tracklet_pkl
-                    .clone()
-                    .map(|path| relative_to(&project.root_dir, &output_dir.join(path)))
-                    .unwrap_or_default(),
-                format!("tracklet:{}", source_asset_id),
-            ),
-        ];
-        for (kind, storage_name, cache_key) in base_records {
-            if storage_name.is_empty() {
-                continue;
-            }
-            project.upsert_derived_artifact(&DerivedArtifactRecord {
-                id: stable_body_artifact_id(source_asset_id, kind, None),
-                source_asset_id: source_asset_id.to_owned(),
-                artifact_kind: kind.to_owned(),
-                storage_name,
-                cache_key,
-                frame_identity: None,
-                created_at: timestamp_now()?,
-            })?;
-        }
-
-        for track in &manifest.tracks {
-            for (kind, relative_path) in [
-                ("body_model_joints", track.joints_json.as_ref()),
-                ("body_model_smpl_sequence", track.smpl_npz.as_ref()),
-                ("body_model_preview_mesh", track.preview_mesh_obj.as_ref()),
-            ] {
-                let Some(relative_path) = relative_path else {
-                    continue;
-                };
-                project.upsert_derived_artifact(&DerivedArtifactRecord {
-                    id: stable_body_artifact_id(source_asset_id, kind, Some(track.track_id)),
-                    source_asset_id: source_asset_id.to_owned(),
-                    artifact_kind: kind.to_owned(),
-                    storage_name: relative_to(&project.root_dir, &output_dir.join(relative_path)),
-                    cache_key: format!("{kind}:{}:{}", source_asset_id, track.track_id),
-                    frame_identity: Some(format!("track:{}", track.track_id)),
-                    created_at: timestamp_now()?,
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     fn top_bar(&mut self, ui: &mut Ui, render_state: Option<&RenderState>) {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -807,19 +582,6 @@ impl StudioState {
                     self.status = format!("Import failed: {error:#}");
                 } else {
                     self.preview_dirty = true;
-                }
-            }
-
-            if ui
-                .add_enabled(
-                    self.active_video_asset().is_some() && self.body_model_task.is_none(),
-                    egui::Button::new("Generate Body Model"),
-                )
-                .on_hover_text("Run the body-model pipeline on the active video and send the results to the Model tab.")
-                .clicked()
-            {
-                if let Err(error) = self.generate_body_model() {
-                    self.status = format!("Body model generation failed: {error:#}");
                 }
             }
 
@@ -1110,7 +872,6 @@ impl StudioState {
             .default_open(false)
             .show(ui, |ui| {
                 ui.small(self.runtime_status.summary());
-                ui.small(self.runtime_status.body_model_summary());
                 if let Some(profile) = &self.gpu_profile {
                     ui.small(format!("GPU Profile: {}", profile.name));
                     ui.small(format!(
@@ -1207,48 +968,6 @@ impl StudioState {
                     }
                 }
             }
-        }
-
-        ui.separator();
-        ui.heading("Body Model");
-        if let Some(asset) = self.active_video_asset() {
-            ui.small(format!("Source Video: {}", asset.source_file_name));
-        } else {
-            ui.small("Source Video: open a video to generate a body model");
-        }
-        ui.small(self.body_model_runtime.summary());
-        if let Some(status) = &self.latest_body_status {
-            ui.small(format!("Phase: {}", status.phase));
-            ui.small(format!("Progress: {:.0}%", status.progress * 100.0));
-            ui.small(&status.message);
-            if let Some(error) = &status.error {
-                ui.colored_label(Color32::from_rgb(255, 160, 140), error);
-            }
-        }
-        let mut selected_job = None;
-        for job in self.body_model_jobs.iter().take(3) {
-            let selected = self
-                .selected_body_job_id
-                .as_ref()
-                .is_some_and(|selected| selected == &job.id);
-            if ui
-                .selectable_label(
-                    selected,
-                    format!(
-                        "{} | {:?} | {:.0}%",
-                        job.id,
-                        job.status,
-                        job.progress * 100.0
-                    ),
-                )
-                .clicked()
-            {
-                selected_job = Some(job.id.clone());
-            }
-        }
-        if let Some(job_id) = selected_job {
-            self.selected_body_job_id = Some(job_id);
-            let _ = self.load_selected_body_manifest();
         }
 
         ui.separator();
@@ -1570,8 +1289,6 @@ impl StudioState {
                 .on_hover_text("Build and tweak the effect stack as connected nodes.");
             ui.selectable_value(&mut self.selected_tab, CenterTab::ThreeD, "3D")
                 .on_hover_text("Depth-based 3D preview and camera controls.");
-            ui.selectable_value(&mut self.selected_tab, CenterTab::Model, "Model")
-                .on_hover_text("Body-model generation jobs and recovered mesh artifacts.");
         });
         ui.separator();
 
@@ -1579,7 +1296,6 @@ impl StudioState {
             CenterTab::Viewport => self.viewport_panel(ui),
             CenterTab::Graph => self.graph_panel(ui),
             CenterTab::ThreeD => self.three_d_panel(ui),
-            CenterTab::Model => self.model_panel(ui),
         }
     }
 
@@ -1799,105 +1515,6 @@ impl StudioState {
         }
 
         self.viewport_panel(ui);
-    }
-
-    fn model_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Body Model Lab");
-        ui.small("Generate tracked human body motion and inspect exported rig artifacts.");
-
-        if self.loaded_body_manifest.is_none() {
-            let _ = self.load_selected_body_manifest();
-        }
-        let Some(manifest) = self.loaded_body_manifest.clone() else {
-            ui.add_space(8.0);
-            ui.label("No generated body model loaded yet.");
-            if self.body_model_task.is_none() && self.active_video_asset().is_none() {
-                ui.small("Open a video file first.");
-            } else if self.body_model_task.is_none() {
-                ui.small("Use Generate Body Model to start extraction.");
-            } else {
-                ui.small("Generation is in progress.");
-            }
-            return;
-        };
-
-        ui.small(format!("Backend: {}", manifest.backend));
-        ui.small(format!("Source: {}", manifest.source_video));
-        ui.small(format!("Tracks: {}", manifest.tracks.len()));
-        if let Some(render_video) = &manifest.render_video {
-            ui.small(format!("Rendered Track Video: {render_video}"));
-        }
-        if let Some(raw_tracklet) = &manifest.raw_tracklet_pkl {
-            ui.small(format!("Tracklet Data: {raw_tracklet}"));
-        }
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            for track in &manifest.tracks {
-                let selected = self.selected_body_track_id == Some(track.track_id);
-                if ui
-                    .selectable_label(
-                        selected,
-                        format!(
-                            "Track {} ({}, {}-{})",
-                            track.track_id, track.frame_count, track.start_frame, track.end_frame
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.selected_body_track_id = Some(track.track_id);
-                }
-            }
-        });
-
-        let selected_track = self
-            .selected_body_track_id
-            .and_then(|track_id| {
-                manifest
-                    .tracks
-                    .iter()
-                    .find(|track| track.track_id == track_id)
-            })
-            .or_else(|| manifest.tracks.first());
-
-        let Some(track) = selected_track else {
-            ui.label("No track data available.");
-            return;
-        };
-        ui.separator();
-        ui.label(format!(
-            "Selected Track {} | mean conf {:.2}",
-            track.track_id, track.mean_confidence
-        ));
-        if let Some(path) = &track.smpl_npz {
-            ui.small(format!("SMPL Sequence: {path}"));
-        }
-        if let Some(path) = &track.preview_mesh_obj {
-            ui.small(format!("Preview Mesh OBJ: {path}"));
-        }
-        if let Some(path) = &track.joints_json {
-            ui.small(format!("Joints JSON: {path}"));
-            if let Some(sequence) = self.load_joint_sequence(path) {
-                ui.add_space(8.0);
-                let available = ui.available_size_before_wrap();
-                let height = available.y.max(240.0).min(420.0);
-                let (rect, _) = ui
-                    .allocate_exact_size(Vec2::new(available.x.max(320.0), height), Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 10.0, Color32::from_rgb(14, 18, 18));
-                if let Some(frame) = self.pick_joint_preview_frame(&sequence) {
-                    self.paint_joint_preview(&painter, rect.shrink(16.0), frame);
-                } else {
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Track has no previewable joints",
-                        FontId::proportional(18.0),
-                        Color32::from_rgb(150, 180, 150),
-                    );
-                }
-            }
-        }
     }
 
     fn graph_panel(&mut self, ui: &mut Ui) {
@@ -2445,7 +2062,6 @@ impl StudioState {
             self.compositions = project.list_compositions()?;
             self.sequences = project.list_sequences()?;
             self.export_jobs = project.list_export_jobs()?;
-            self.body_model_jobs = project.list_body_model_jobs()?;
             self.derived_artifacts = project.list_derived_artifacts()?;
             self.waveforms = self
                 .derived_artifacts
@@ -2462,7 +2078,6 @@ impl StudioState {
             self.compositions.clear();
             self.sequences.clear();
             self.export_jobs.clear();
-            self.body_model_jobs.clear();
             self.derived_artifacts.clear();
             self.waveforms.clear();
         }
@@ -2475,11 +2090,6 @@ impl StudioState {
         self.sync_from_project()?;
         self.reset_transport();
         self.depth_prep = None;
-        self.body_model_task = None;
-        self.latest_body_status = None;
-        self.loaded_body_manifest = None;
-        self.selected_body_job_id = self.body_model_jobs.first().map(|job| job.id.clone());
-        self.selected_body_track_id = None;
         self.selected_node_ids.clear();
         self.selected_clip_id = None;
         self.pending_edge_from = None;
@@ -2487,117 +2097,10 @@ impl StudioState {
         Ok(())
     }
 
-    fn generate_body_model(&mut self) -> Result<()> {
-        let project = self
-            .project
-            .as_ref()
-            .ok_or_else(|| anyhow!("no project is open"))?;
-        let asset = self
-            .active_video_asset()
-            .ok_or_else(|| anyhow!("open a video before generating a body model"))?;
-        let mut job = project.create_body_model_job(asset.id.clone())?;
-        let mut request = model_core::job_paths(&project.root_dir, &job.id)?;
-        request.source_video = project.root_dir.join(&asset.storage_name);
-        let child = spawn_body_model_worker(&self.body_model_runtime, &request)?;
-        job.status = BodyModelJobStatus::Running;
-        job.backend_name = self
-            .body_model_runtime
-            .available_backend()
-            .map(|backend| backend.label().to_owned());
-        job.output_dir = Some(relative_to(&project.root_dir, &request.output_dir));
-        job.manifest_path = Some(relative_to(&project.root_dir, &request.manifest_path));
-        job.progress = 0.0;
-        job.updated_at = timestamp_now()?;
-        project.update_body_model_job(&job)?;
-        self.body_model_task = Some(BodyModelTask {
-            job_id: job.id.clone(),
-            source_asset_id: asset.id.clone(),
-            output_dir: request.output_dir.clone(),
-            status_path: request.status_path.clone(),
-            manifest_path: request.manifest_path.clone(),
-            _log_path: request.log_path.clone(),
-            child,
-        });
-        self.latest_body_status = Some(BodyModelWorkerStatus {
-            phase: "starting".to_owned(),
-            message: format!(
-                "Starting body model generation for {}",
-                asset.source_file_name
-            ),
-            progress: 0.0,
-            backend: job.backend_name.clone(),
-            updated_at: timestamp_now()?,
-            manifest_path: None,
-            error: None,
-        });
-        self.selected_body_job_id = Some(job.id);
-        self.selected_body_track_id = None;
-        self.selected_tab = CenterTab::Model;
-        self.sync_from_project()?;
-        self.status = format!("Generating body model for {}", asset.source_file_name);
-        Ok(())
-    }
-
-    fn load_selected_body_manifest(&mut self) -> Result<()> {
-        let project = self
-            .project
-            .as_ref()
-            .ok_or_else(|| anyhow!("no project is open"))?;
-        let selected_job = self
-            .selected_body_job_id
-            .as_ref()
-            .and_then(|job_id| self.body_model_jobs.iter().find(|job| &job.id == job_id))
-            .cloned()
-            .or_else(|| {
-                self.body_model_jobs
-                    .iter()
-                    .find(|job| job.status == BodyModelJobStatus::Complete)
-                    .cloned()
-            })
-            .ok_or_else(|| anyhow!("no completed body model job available"))?;
-        let manifest_relative = selected_job
-            .manifest_path
-            .clone()
-            .ok_or_else(|| anyhow!("selected job has no manifest path"))?;
-        let manifest = read_manifest(&project.root_dir.join(manifest_relative))?;
-        self.selected_body_job_id = Some(selected_job.id);
-        self.selected_body_track_id = manifest.selected_track_id;
-        self.loaded_body_manifest = Some(manifest);
-        Ok(())
-    }
-
     fn active_render_target(&self) -> Option<RenderTarget> {
         self.project
             .as_ref()
             .map(|project| project.document.settings.active_render_target)
-    }
-
-    fn active_video_asset(&self) -> Option<AssetRecord> {
-        let project = self.project.as_ref()?;
-        let composition = self
-            .compositions
-            .iter()
-            .find(|composition| composition.id == project.document.settings.active_composition_id);
-        if let Some(composition) = composition {
-            let referenced_asset_ids = composition
-                .graph
-                .nodes
-                .iter()
-                .filter_map(|node| match &node.params {
-                    NodeParams::AssetInput(params) => params.asset_id.as_deref(),
-                    _ => None,
-                })
-                .collect::<HashSet<_>>();
-            if let Some(asset) = self.assets.iter().find(|asset| {
-                referenced_asset_ids.contains(asset.id.as_str()) && asset.kind == AssetKind::Video
-            }) {
-                return Some(asset.clone());
-            }
-        }
-        self.assets
-            .iter()
-            .find(|asset| asset.kind == AssetKind::Video)
-            .cloned()
     }
 
     fn active_source_kind(&self) -> Option<RenderSourceKind> {
@@ -3220,114 +2723,6 @@ impl StudioState {
         Ok(())
     }
 
-    fn load_joint_sequence(&self, relative_path: &str) -> Option<JointSequenceFile> {
-        let project = self.project.as_ref()?;
-        let job = self
-            .selected_body_job_id
-            .as_ref()
-            .and_then(|job_id| self.body_model_jobs.iter().find(|job| &job.id == job_id))
-            .or_else(|| self.body_model_jobs.first())?;
-        let output_dir = job
-            .output_dir
-            .as_ref()
-            .map(|path| project.root_dir.join(path))
-            .unwrap_or_else(|| project.body_model_job_root(&job.id));
-        let full_path = output_dir.join(relative_path);
-        let bytes = fs::read(full_path).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    fn pick_joint_preview_frame<'a>(
-        &self,
-        sequence: &'a JointSequenceFile,
-    ) -> Option<&'a JointSequenceFrame> {
-        if sequence.frames.is_empty() {
-            return None;
-        }
-        let desired_frame = self
-            .transport_playhead_seconds
-            .map(|seconds| frame_index_at_time(seconds, None) as i64);
-        desired_frame
-            .and_then(|target| {
-                sequence
-                    .frames
-                    .iter()
-                    .min_by_key(|frame| frame.frame_index.unwrap_or_default().abs_diff(target))
-            })
-            .or_else(|| sequence.frames.first())
-    }
-
-    fn paint_joint_preview(&self, painter: &egui::Painter, rect: Rect, frame: &JointSequenceFrame) {
-        let Some(joints) = &frame.joints3d else {
-            return;
-        };
-        let points = joints
-            .iter()
-            .filter_map(|joint| (joint.len() >= 3).then_some((joint[0], joint[1], joint[2])))
-            .collect::<Vec<_>>();
-        if points.is_empty() {
-            return;
-        }
-
-        let min_x = points
-            .iter()
-            .map(|point| point.0)
-            .fold(f32::INFINITY, f32::min);
-        let max_x = points
-            .iter()
-            .map(|point| point.0)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let min_y = points
-            .iter()
-            .map(|point| point.1)
-            .fold(f32::INFINITY, f32::min);
-        let max_y = points
-            .iter()
-            .map(|point| point.1)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let span_x = (max_x - min_x).max(1e-3);
-        let span_y = (max_y - min_y).max(1e-3);
-        let scale = (rect.width() / span_x).min(rect.height() / span_y) * 0.8;
-        let offset = rect.center();
-
-        for (x, y, z) in points {
-            let screen = Pos2::new(
-                offset.x + ((x - (min_x + max_x) * 0.5) * scale),
-                offset.y - ((y - (min_y + max_y) * 0.5) * scale),
-            );
-            let shade = (0.45 + (z * 0.1)).clamp(0.25, 1.0);
-            let color = Color32::from_rgb(
-                (40.0 * shade) as u8,
-                (220.0 * shade) as u8,
-                (110.0 * shade) as u8,
-            );
-            painter.circle_filled(screen, 3.2, color);
-        }
-
-        painter.text(
-            rect.left_top() + Vec2::new(0.0, -6.0),
-            Align2::LEFT_BOTTOM,
-            format!(
-                "Frame {} | conf {:.2}",
-                frame.frame_index.unwrap_or_default(),
-                frame.confidence
-            ),
-            FontId::proportional(14.0),
-            Color32::from_rgb(180, 220, 180),
-        );
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct JointSequenceFile {
-    frames: Vec<JointSequenceFrame>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct JointSequenceFrame {
-    frame_index: Option<i64>,
-    confidence: f32,
-    joints3d: Option<Vec<Vec<f32>>>,
 }
 
 fn export_target_label(target: ExportTarget) -> &'static str {
@@ -3417,11 +2812,4 @@ fn prioritize_frame_indices(frame_count: u64, stride: u64, pivot: u64) -> Vec<u6
     }
 
     ordered
-}
-
-fn stable_body_artifact_id(source_asset_id: &str, kind: &str, track_id: Option<i64>) -> String {
-    match track_id {
-        Some(track_id) => format!("body_artifact_{source_asset_id}_{kind}_{track_id}"),
-        None => format!("body_artifact_{source_asset_id}_{kind}"),
-    }
 }

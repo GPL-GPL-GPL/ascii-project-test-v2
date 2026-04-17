@@ -2,7 +2,6 @@
 members = [
     "app-shell",
     "media-core",
-    "model-core",
     "ml-core",
     "platform-win",
     "project-core",
