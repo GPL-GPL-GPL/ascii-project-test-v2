@@ -243,6 +243,12 @@ impl StudioState {
                 self.inspector(ui);
             });
 
+        egui::Panel::bottom("status_strip")
+            .resizable(false)
+            .show_inside(root_ui, |ui| {
+                self.status_strip(ui);
+            });
+
         egui::Panel::bottom("timeline_panel")
             .resizable(true)
             .default_size(220.0)
@@ -551,20 +557,7 @@ impl StudioState {
                 }
             }
 
-            if ui
-                .add_enabled(
-                    self.project.is_some(),
-                    egui::Button::new("Reimport Last Export"),
-                )
-                .on_hover_text("Pull the latest finished export back in as a fresh source pass without overwriting the current setup.")
-                .clicked()
-            {
-                if let Err(error) = self.reimport_last_export() {
-                    self.status = format!("Reimport failed: {error:#}");
-                } else {
-                    self.preview_dirty = true;
-                }
-            }
+            ui.separator();
 
             if ui
                 .add_enabled(self.project.is_some(), egui::Button::new("Add Media"))
@@ -623,29 +616,48 @@ impl StudioState {
                     self.status = format!("Export failed: {error:#}");
                 }
             }
-
-            ui.separator();
-            ui.label(format!("Renderer: {}", self.renderer.backend_name()));
-            if let Some(project) = &self.project {
-                ui.small(if project.is_temporary() {
-                    "Temp Session"
-                } else {
-                    "Saved Project"
-                });
-            }
         });
+    }
 
-        ui.add_space(4.0);
-        ui.colored_label(Color32::from_rgb(190, 210, 255), &self.status);
-        if !self.runtime_status.is_complete() {
-            ui.small(self.runtime_status.summary());
-        }
+    fn status_strip(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let status_text = if self.status.is_empty() {
+                "Ready".to_owned()
+            } else {
+                self.status.clone()
+            };
+            ui.add(
+                egui::Label::new(egui::RichText::new(status_text).color(Color32::from_rgb(
+                    190, 210, 255,
+                )))
+                .truncate(),
+            );
+
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.runtime_status.is_complete() {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 180, 120),
+                        self.runtime_status.summary(),
+                    );
+                    ui.separator();
+                }
+                if let Some(project) = &self.project {
+                    ui.small(if project.is_temporary() {
+                        "Temp Session"
+                    } else {
+                        "Saved Project"
+                    });
+                    ui.separator();
+                }
+                ui.small(format!("Renderer: {}", self.renderer.backend_name()));
+            });
+        });
     }
 
     fn asset_browser(&mut self, ui: &mut Ui) {
         ui.heading("Assets");
         ui.label(format!("{} imported", self.assets.len()));
-        ui.small("Source files available to the graph, timeline, and model generator.");
+        ui.small("Source files available to the preview and timeline.");
         ui.separator();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -693,63 +705,71 @@ impl StudioState {
             project.document.schema_version,
             self.assets.len()
         ));
-        ui.small("Open File to start quickly, tweak nodes in Graph, then save later if the session is worth keeping.");
+        ui.small("Open a file to start a temp session. Edits autosave; use Save Project As to keep the session.");
 
         ui.add_space(8.0);
 
-        ComboBox::from_label("Composition")
-            .selected_text(
-                self.compositions
-                    .iter()
-                    .find(|composition| {
-                        composition.id == project.document.settings.active_composition_id
-                    })
-                    .map(|composition| composition.name.clone())
-                    .unwrap_or_else(|| "Select".to_owned()),
-            )
-            .show_ui(ui, |ui| {
-                for composition in &self.compositions {
-                    if ui
-                        .selectable_label(
-                            composition.id == project.document.settings.active_composition_id,
-                            &composition.name,
-                        )
-                        .clicked()
-                    {
-                        project.document.settings.active_composition_id = composition.id.clone();
-                        let _ = project.save().map_err(|error| {
-                            self.status =
-                                format!("Failed to save composition selection: {error:#}");
-                        });
-                        self.preview_dirty = true;
+        if self.compositions.len() > 1 {
+            ComboBox::from_label("Composition")
+                .selected_text(
+                    self.compositions
+                        .iter()
+                        .find(|composition| {
+                            composition.id == project.document.settings.active_composition_id
+                        })
+                        .map(|composition| composition.name.clone())
+                        .unwrap_or_else(|| "Select".to_owned()),
+                )
+                .show_ui(ui, |ui| {
+                    for composition in &self.compositions {
+                        if ui
+                            .selectable_label(
+                                composition.id == project.document.settings.active_composition_id,
+                                &composition.name,
+                            )
+                            .clicked()
+                        {
+                            project.document.settings.active_composition_id =
+                                composition.id.clone();
+                            let _ = project.save().map_err(|error| {
+                                self.status =
+                                    format!("Failed to save composition selection: {error:#}");
+                            });
+                            self.preview_dirty = true;
+                        }
                     }
-                }
-            });
+                });
+        }
 
-        ComboBox::from_label("Sequence")
-            .selected_text(
-                self.sequences
-                    .iter()
-                    .find(|sequence| sequence.id == project.document.settings.active_sequence_id)
-                    .map(|sequence| sequence.name.clone())
-                    .unwrap_or_else(|| "Select".to_owned()),
-            )
-            .show_ui(ui, |ui| {
-                for sequence in &self.sequences {
-                    if ui
-                        .selectable_label(
-                            sequence.id == project.document.settings.active_sequence_id,
-                            &sequence.name,
-                        )
-                        .clicked()
-                    {
-                        project.document.settings.active_sequence_id = sequence.id.clone();
-                        let _ = project.save().map_err(|error| {
-                            self.status = format!("Failed to save sequence selection: {error:#}");
-                        });
+        if self.sequences.len() > 1 {
+            ComboBox::from_label("Sequence")
+                .selected_text(
+                    self.sequences
+                        .iter()
+                        .find(|sequence| {
+                            sequence.id == project.document.settings.active_sequence_id
+                        })
+                        .map(|sequence| sequence.name.clone())
+                        .unwrap_or_else(|| "Select".to_owned()),
+                )
+                .show_ui(ui, |ui| {
+                    for sequence in &self.sequences {
+                        if ui
+                            .selectable_label(
+                                sequence.id == project.document.settings.active_sequence_id,
+                                &sequence.name,
+                            )
+                            .clicked()
+                        {
+                            project.document.settings.active_sequence_id = sequence.id.clone();
+                            let _ = project.save().map_err(|error| {
+                                self.status =
+                                    format!("Failed to save sequence selection: {error:#}");
+                            });
+                        }
                     }
-                }
-            });
+                });
+        }
 
         ComboBox::from_label("Render Target")
             .selected_text(render_target_label(
@@ -778,89 +798,98 @@ impl StudioState {
             });
 
         ui.separator();
-        let mut camera_changed = false;
-        CollapsingHeader::new("3D Camera (Advanced)")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.small("Usually you can orbit directly in the 3D tab. These are the manual camera overrides.");
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.yaw,
-                            -180.0..=180.0,
-                        )
-                        .text("Yaw"),
-                    )
-                    .on_hover_text("Rotate left or right around the subject.")
-                    .changed();
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.pitch,
-                            -89.0..=89.0,
-                        )
-                        .text("Pitch"),
-                    )
-                    .on_hover_text("Tilt the camera up or down.")
-                    .changed();
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.distance,
-                            0.5..=6.0,
-                        )
-                        .text("Distance"),
-                    )
-                    .on_hover_text("Move the camera closer or farther.")
-                    .changed();
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.pan_x,
-                            -2.0..=2.0,
-                        )
-                        .text("Pan X"),
-                    )
-                    .on_hover_text("Shift the camera target left or right.")
-                    .changed();
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.pan_y,
-                            -2.0..=2.0,
-                        )
-                        .text("Pan Y"),
-                    )
-                    .on_hover_text("Shift the camera target up or down.")
-                    .changed();
-                camera_changed |= ui
-                    .add(
-                        egui::Slider::new(
-                            &mut project.document.settings.camera_3d.fov_degrees,
-                            20.0..=90.0,
-                        )
-                        .text("FOV"),
-                    )
-                    .on_hover_text("Wider values feel more dramatic; lower values feel more telephoto.")
-                    .changed();
-                if ui
-                    .button("Reset Camera")
-                    .on_hover_text("Restore the default 3D camera.")
-                    .clicked()
-                {
-                    project.document.settings.camera_3d = Camera3DState::default();
-                    camera_changed = true;
+        ui.heading("Effects");
+        if let Some(mut composition) = self.active_composition() {
+            let mut any_changed = false;
+            let mut any_editable = false;
+            for node in composition.graph.nodes.iter_mut() {
+                if !node_kind_is_editable(node.kind) {
+                    continue;
                 }
-            });
-        if camera_changed {
-            let _ = project.save().map_err(|error| {
-                self.status = format!("Failed to save camera state: {error:#}");
-            });
-            self.preview_dirty = true;
-            self.last_preview_edit = Some(Instant::now());
+                any_editable = true;
+                let header_id = ui.make_persistent_id(("effect", &node.id));
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    header_id,
+                    true,
+                )
+                .show_header(ui, |ui| {
+                    any_changed |= ui
+                        .checkbox(&mut node.enabled, "")
+                        .on_hover_text("Bypass this effect without removing it.")
+                        .changed();
+                    ui.label(egui::RichText::new(node_kind_label(node.kind)).strong());
+                })
+                .body(|ui| {
+                    ui.small(node_kind_help(node.kind));
+                    if self.node_inspector(ui, node) {
+                        any_changed = true;
+                    }
+                });
+                ui.add_space(2.0);
+            }
+            if !any_editable {
+                ui.small("No effects in this composition yet.");
+            }
+            if any_changed {
+                if let Err(error) = self.save_composition(composition) {
+                    self.status = format!("Failed to save edits: {error:#}");
+                }
+            }
+        } else {
+            ui.small("Open a file to start editing effects.");
         }
 
         ui.separator();
+        self.diagnostics_section(ui);
+
+        ui.separator();
+        ui.heading("Exports");
+        let has_finished_export = self
+            .export_jobs
+            .iter()
+            .any(|job| matches!(job.status, ExportStatus::Complete));
+        if ui
+            .add_enabled(
+                self.project.is_some() && has_finished_export,
+                egui::Button::new("Reimport Last Export"),
+            )
+            .on_hover_text(
+                "Pull the latest finished export back in as a fresh source pass without overwriting the current setup.",
+            )
+            .clicked()
+        {
+            if let Err(error) = self.reimport_last_export() {
+                self.status = format!("Reimport failed: {error:#}");
+            } else {
+                self.preview_dirty = true;
+            }
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .show(ui, |ui| {
+                for job in &self.export_jobs {
+                    ui.group(|ui| {
+                        ui.label(format!(
+                            "{} • {}",
+                            export_target_label(job.target),
+                            job.source_ref
+                        ));
+                        ui.small(format!("{:?} • {:.0}%", job.status, job.progress * 100.0));
+                        if let Some(path) = &job.output_path {
+                            ui.small(path);
+                        }
+                        if let Some(failure) = &job.failure_detail {
+                            ui.colored_label(Color32::LIGHT_RED, failure);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn diagnostics_section(&mut self, ui: &mut Ui) {
         CollapsingHeader::new("Runtime Diagnostics (Advanced)")
             .default_open(false)
             .show(ui, |ui| {
@@ -940,84 +969,12 @@ impl StudioState {
                     ui.small("No render diagnostics yet.");
                 }
             });
-
-        ui.separator();
-        ui.heading("Effects");
-        if let Some(mut composition) = self.active_composition() {
-            let mut any_changed = false;
-            for node in composition.graph.nodes.iter_mut() {
-                ui.group(|ui| {
-                    ui.label(format!("{:?}", node.kind));
-                    ui.small(node_kind_help(node.kind));
-                    if self.node_inspector(ui, node) {
-                        any_changed = true;
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            if any_changed {
-                if let Err(error) = self.save_composition(composition) {
-                    self.status = format!("Failed to save edits: {error:#}");
-                }
-            }
-        } else {
-            ui.small("Open a file to start editing effects.");
-        }
-
-        ui.separator();
-        ui.heading("Exports");
-        egui::ScrollArea::vertical()
-            .max_height(200.0)
-            .show(ui, |ui| {
-                for job in &self.export_jobs {
-                    ui.group(|ui| {
-                        ui.label(format!(
-                            "{} • {}",
-                            export_target_label(job.target),
-                            job.source_ref
-                        ));
-                        ui.small(format!("{:?} • {:.0}%", job.status, job.progress * 100.0));
-                        if let Some(path) = &job.output_path {
-                            ui.small(path);
-                        }
-                        if let Some(failure) = &job.failure_detail {
-                            ui.colored_label(Color32::LIGHT_RED, failure);
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-            });
     }
 
     fn node_inspector(&mut self, ui: &mut Ui, node: &mut NodeSpec) -> bool {
         let mut changed = false;
-        ui.checkbox(&mut node.enabled, "Enabled")
-            .on_hover_text("Toggle this node without deleting it from the graph.")
-            .changed()
-            .then(|| changed = true);
-        ui.horizontal(|ui| {
-            ui.label("X")
-                .on_hover_text("Horizontal position in the graph editor.");
-            changed |= ui
-                .add(egui::DragValue::new(&mut node.position[0]).speed(1.0))
-                .on_hover_text("Horizontal position in the graph editor.")
-                .changed();
-            ui.label("Y")
-                .on_hover_text("Vertical position in the graph editor.");
-            changed |= ui
-                .add(egui::DragValue::new(&mut node.position[1]).speed(1.0))
-                .on_hover_text("Vertical position in the graph editor.")
-                .changed();
-        });
 
         match &mut node.params {
-            NodeParams::AssetInput(params) => {
-                ui.small("This node is the source media feeding the graph.");
-                ui.label(format!(
-                    "Asset: {}",
-                    params.asset_id.clone().unwrap_or_else(|| "None".to_owned())
-                ));
-            }
             NodeParams::PixelSort(params) => {
                 ui.small("Threshold, angle, and sort metric are the main controls. Open Advanced for the rest.");
                 changed |= ui
@@ -1263,9 +1220,7 @@ impl StudioState {
                     .on_hover_text("Amount of scanline wobble and jitter.")
                     .changed();
             }
-            NodeParams::Output => {
-                ui.small("Whatever feeds this node becomes the final preview and export.");
-            }
+            NodeParams::AssetInput(_) | NodeParams::Output => {}
         }
 
         if changed {
@@ -1295,19 +1250,64 @@ impl StudioState {
         ui.small("Main preview. This follows the render/export pipeline and preserves the source aspect ratio.");
         ui.add_space(6.0);
 
-        match &self.preview_surface {
-            Some(PreviewSurface::Cpu(texture)) => {
-                self.paint_preview_image(ui, texture.id(), texture.size_vec2());
-            }
-            Some(PreviewSurface::Gpu { id, size }) => {
-                self.paint_preview_image(ui, *id, *size);
-            }
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Open a file to start a temp session and see a preview.");
-                });
-            }
+        let surface_info = self.preview_surface.as_ref().map(|surface| match surface {
+            PreviewSurface::Cpu(texture) => (texture.id(), texture.size_vec2()),
+            PreviewSurface::Gpu { id, size } => (*id, *size),
+        });
+
+        match surface_info {
+            Some((id, size)) => self.paint_preview_image(ui, id, size),
+            None => self.paint_empty_state(ui),
         }
+    }
+
+    fn paint_empty_state(&mut self, ui: &mut Ui) {
+        let available = ui.available_size();
+        let (rect, _response) = ui.allocate_exact_size(available, Sense::hover());
+        let painter = ui.painter_at(rect);
+        let inset = rect.shrink(16.0);
+        painter.rect_stroke(
+            inset,
+            16.0,
+            Stroke::new(1.5, Color32::from_rgb(70, 82, 100)),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inset), |ui| {
+            ui.with_layout(
+                Layout::centered_and_justified(Direction::TopDown),
+                |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(inset.height() * 0.25);
+                        ui.label(
+                            egui::RichText::new("Drop a file — or click Open File")
+                                .size(22.0)
+                                .color(Color32::from_rgb(220, 228, 245)),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Images, videos, audio — anything you can preview. Click below to browse.",
+                            )
+                            .size(13.0)
+                            .color(Color32::from_rgb(150, 160, 180)),
+                        );
+                        ui.add_space(14.0);
+                        let button = ui.add(
+                            egui::Button::new(egui::RichText::new("Open File").size(15.0))
+                                .min_size(Vec2::new(140.0, 32.0)),
+                        );
+                        if button.clicked() {
+                            if let Err(error) = self.open_file() {
+                                self.status = format!("Open file failed: {error:#}");
+                            } else {
+                                self.preview_dirty = true;
+                            }
+                        }
+                    });
+                },
+            );
+        });
     }
 
     fn three_d_panel(&mut self, ui: &mut Ui) {
@@ -2497,7 +2497,7 @@ fn export_target_label(target: ExportTarget) -> &'static str {
 
 fn node_kind_help(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::AssetInput => "Start of the graph. This points at the source image or video.",
+        NodeKind::AssetInput => "Source media feeding the pipeline.",
         NodeKind::PixelSort => {
             "Reorders pixels into directional streaks based on brightness, hue, or edges."
         }
@@ -2511,6 +2511,31 @@ fn node_kind_help(kind: NodeKind) -> &'static str {
         NodeKind::DepthOutput => "Depth-specific output path used by the 3D pipeline.",
         NodeKind::ThreeDOutput => "Final 3D output destination for extrude or parallax rendering.",
     }
+}
+
+fn node_kind_label(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::AssetInput => "Source",
+        NodeKind::PixelSort => "Pixel Sort",
+        NodeKind::Ascii => "ASCII",
+        NodeKind::ChromaticShift => "Chromatic Shift",
+        NodeKind::Streak => "Streak",
+        NodeKind::Glitch => "Glitch",
+        NodeKind::PreviewOutput => "Preview Output",
+        NodeKind::DepthOutput => "Depth Output",
+        NodeKind::ThreeDOutput => "3D Output",
+    }
+}
+
+fn node_kind_is_editable(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::PixelSort
+            | NodeKind::Ascii
+            | NodeKind::ChromaticShift
+            | NodeKind::Streak
+            | NodeKind::Glitch
+    )
 }
 
 fn render_target_label(target: RenderTarget) -> &'static str {

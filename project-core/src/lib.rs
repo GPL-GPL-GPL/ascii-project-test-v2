@@ -145,28 +145,6 @@ pub struct ExportJobRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum BodyModelJobStatus {
-    Pending,
-    Running,
-    Complete,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct BodyModelJobRecord {
-    pub id: String,
-    pub source_asset_id: String,
-    pub backend_name: Option<String>,
-    pub status: BodyModelJobStatus,
-    pub output_dir: Option<String>,
-    pub manifest_path: Option<String>,
-    pub progress: f32,
-    pub failure_detail: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DerivedArtifactRecord {
     pub id: String,
@@ -1111,33 +1089,8 @@ impl ProjectHandle {
         Ok(record)
     }
 
-    pub fn create_body_model_job(
-        &self,
-        source_asset_id: impl Into<String>,
-    ) -> Result<BodyModelJobRecord> {
-        let now = now_rfc3339()?;
-        let record = BodyModelJobRecord {
-            id: generate_id("body_model"),
-            source_asset_id: source_asset_id.into(),
-            backend_name: None,
-            status: BodyModelJobStatus::Pending,
-            output_dir: None,
-            manifest_path: None,
-            progress: 0.0,
-            failure_detail: None,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        upsert_body_model_job(&self.conn, &record)?;
-        Ok(record)
-    }
-
     pub fn update_export_job(&self, record: &ExportJobRecord) -> Result<()> {
         upsert_export(&self.conn, record)
-    }
-
-    pub fn update_body_model_job(&self, record: &BodyModelJobRecord) -> Result<()> {
-        upsert_body_model_job(&self.conn, record)
     }
 
     pub fn list_export_jobs(&self) -> Result<Vec<ExportJobRecord>> {
@@ -1146,16 +1099,6 @@ impl ProjectHandle {
              FROM exports ORDER BY created_at DESC",
         )?;
         let rows = statement.query_map([], decode_export_row)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
-    pub fn list_body_model_jobs(&self) -> Result<Vec<BodyModelJobRecord>> {
-        let mut statement = self.conn.prepare(
-            "SELECT id, source_asset_id, backend_name, status, output_dir, manifest_path, progress, failure_detail, created_at, updated_at \
-             FROM body_model_jobs ORDER BY created_at DESC",
-        )?;
-        let rows = statement.query_map([], decode_body_model_job_row)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -1218,10 +1161,6 @@ impl ProjectHandle {
 
     pub fn derived_artifact_full_path(&self, artifact: &DerivedArtifactRecord) -> PathBuf {
         self.root_dir.join(&artifact.storage_name)
-    }
-
-    pub fn body_model_job_root(&self, job_id: &str) -> PathBuf {
-        self.directories.cache.join("body_models").join(job_id)
     }
 
     pub fn upsert_derived_artifact(&self, record: &DerivedArtifactRecord) -> Result<()> {
@@ -1638,18 +1577,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS body_model_jobs (
-            id TEXT PRIMARY KEY,
-            source_asset_id TEXT NOT NULL,
-            backend_name TEXT,
-            status TEXT NOT NULL,
-            output_dir TEXT,
-            manifest_path TEXT,
-            progress REAL NOT NULL,
-            failure_detail TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
+        DROP TABLE IF EXISTS body_model_jobs;
         CREATE TABLE IF NOT EXISTS derived_artifacts (
             id TEXT PRIMARY KEY,
             source_asset_id TEXT NOT NULL,
@@ -1799,36 +1727,6 @@ fn upsert_export(conn: &Connection, record: &ExportJobRecord) -> Result<()> {
     Ok(())
 }
 
-fn upsert_body_model_job(conn: &Connection, record: &BodyModelJobRecord) -> Result<()> {
-    conn.execute(
-        "INSERT INTO body_model_jobs (
-            id, source_asset_id, backend_name, status, output_dir, manifest_path, progress, failure_detail, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-        ON CONFLICT(id) DO UPDATE SET
-            source_asset_id = excluded.source_asset_id,
-            backend_name = excluded.backend_name,
-            status = excluded.status,
-            output_dir = excluded.output_dir,
-            manifest_path = excluded.manifest_path,
-            progress = excluded.progress,
-            failure_detail = excluded.failure_detail,
-            updated_at = excluded.updated_at",
-        params![
-            record.id,
-            record.source_asset_id,
-            record.backend_name,
-            body_model_job_status_to_str(record.status),
-            record.output_dir,
-            record.manifest_path,
-            record.progress,
-            record.failure_detail,
-            record.created_at,
-            record.updated_at,
-        ],
-    )?;
-    Ok(())
-}
-
 fn upsert_derived_artifact(conn: &Connection, record: &DerivedArtifactRecord) -> Result<()> {
     conn.execute(
         "INSERT INTO derived_artifacts (
@@ -1903,21 +1801,6 @@ fn decode_export_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExportJobRecor
         failure_detail: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
-    })
-}
-
-fn decode_body_model_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BodyModelJobRecord> {
-    Ok(BodyModelJobRecord {
-        id: row.get(0)?,
-        source_asset_id: row.get(1)?,
-        backend_name: row.get(2)?,
-        status: parse_body_model_job_status(&row.get::<_, String>(3)?)?,
-        output_dir: row.get(4)?,
-        manifest_path: row.get(5)?,
-        progress: row.get(6)?,
-        failure_detail: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
     })
 }
 
@@ -2004,27 +1887,6 @@ fn parse_export_status(raw: &str) -> rusqlite::Result<ExportStatus> {
         "complete" => Ok(ExportStatus::Complete),
         "failed" => Ok(ExportStatus::Failed),
         other => Err(to_sql_error(anyhow!("unknown export status {other}"))),
-    }
-}
-
-fn body_model_job_status_to_str(status: BodyModelJobStatus) -> &'static str {
-    match status {
-        BodyModelJobStatus::Pending => "pending",
-        BodyModelJobStatus::Running => "running",
-        BodyModelJobStatus::Complete => "complete",
-        BodyModelJobStatus::Failed => "failed",
-    }
-}
-
-fn parse_body_model_job_status(raw: &str) -> rusqlite::Result<BodyModelJobStatus> {
-    match raw {
-        "pending" => Ok(BodyModelJobStatus::Pending),
-        "running" => Ok(BodyModelJobStatus::Running),
-        "complete" => Ok(BodyModelJobStatus::Complete),
-        "failed" => Ok(BodyModelJobStatus::Failed),
-        other => Err(to_sql_error(anyhow!(
-            "unknown body model job status {other}"
-        ))),
     }
 }
 
